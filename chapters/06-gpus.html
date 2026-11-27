@@ -1,0 +1,313 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>GPUs for Inference Engineers — The Inference Engineer</title>
+<script>try{var t=localStorage.getItem('ieb-theme');if(t==='light'||t==='dark')document.documentElement.dataset.theme=t}catch(e){}</script>
+<link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=EB+Garamond:ital,wght@0,400;0,500;0,600;0,700;1,400;1,500;1,600&family=Inter:wght@400;500;600&family=IBM+Plex+Mono:wght@400;500;600&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="../assets/book.css">
+</head>
+<body data-root="../" data-chapter="6">
+<main class="main"><article class="content">
+
+<header class="chapter-hero">
+  <div class="bignum">06</div>
+  <div class="kicker">Chapter 6 · The Physics of Inference</div>
+  <h1>GPUs for Inference Engineers</h1>
+  <p class="lead">You don't need to write CUDA to be a great inference engineer. You do need a mental model of the machine: where data lives, how fast it moves, and what keeps the math units fed.</p>
+  <div class="meta"><span>⏱ 22 min read</span><span>▶ 3 interactives</span></div>
+</header>
+
+<div class="objectives">
+  <h4>By the end of this chapter you will</h4>
+  <ul>
+    <li>Name the parts of a GPU that matter for inference: SMs, tensor cores, SRAM, L2, HBM.</li>
+    <li>Understand the memory hierarchy and why "keep data on-chip" is the core of kernel optimization.</li>
+    <li>Explain kernel fusion, launch overhead and CUDA graphs.</li>
+    <li>Choose a GPU for a workload using memory capacity, bandwidth and FLOPs.</li>
+  </ul>
+</div>
+
+<h2><span class="sec">6.1</span>Anatomy of a GPU</h2>
+<p>A modern data-center GPU such as the NVIDIA H100 is a grid of <b>streaming multiprocessors (SMs)</b> — 132 of them on an H100 SXM. Each SM contains:</p>
+<ul>
+  <li><b>Tensor cores</b> — specialized units that multiply small matrix tiles in one instruction. Nearly all inference FLOPs happen here.</li>
+  <li><b>CUDA cores</b> — general-purpose arithmetic for everything else (softmax, normalization, activation functions).</li>
+  <li><b>Registers and shared memory (SRAM)</b> — tiny, extremely fast on-chip storage, a few hundred KB per SM.</li>
+</ul>
+<p>All SMs share an <b>L2 cache</b> (≈ 50 MB on H100) and the big <b>HBM</b> (high-bandwidth memory, 80 GB on H100) stacked next to the chip. Work is launched as <b>kernels</b>: functions that run thousands of threads in parallel across the SMs.</p>
+
+<div class="callout analogy">
+  <div class="tag">◆ Analogy</div>
+  <p>Think of a factory. SMs are 132 workshops. Tensor cores are the power tools in each workshop. SRAM is each workbench — tiny, but everything on it is instantly at hand. HBM is the warehouse across the street: huge, fast by warehouse standards, but every trip costs time. Fast kernels are the ones that make few trips to the warehouse and do as much work as possible at the bench.</p>
+</div>
+
+<h2><span class="sec">6.2</span>The memory hierarchy</h2>
+<p>Each level down is bigger and slower. Watch the particles: each moves at a speed proportional (on a log scale) to that link's bandwidth.</p>
+
+<div class="figure wide">
+  <div class="fig-head"><span class="label">FIG 6.1</span><span class="title">Where data lives on an H100 server (approximate)</span><span class="badge">animated</span></div>
+  <div class="stage"><canvas id="mh"></canvas></div>
+  <div class="caption"><b>Roughly a 10× drop at each step.</b> On-chip SRAM moves tens of TB/s in aggregate; HBM ≈ 3.35 TB/s; CPU memory over PCIe Gen5 ≈ 64 GB/s; NVMe SSD a few GB/s. A model that spills out of HBM onto the CPU becomes ~50× slower — which is why "does it fit in GPU memory?" is always the first question.</div>
+</div>
+
+<div class="table-wrap"><table>
+  <tr><th>Level</th><th>Capacity (H100)</th><th>Bandwidth</th><th>Holds during inference</th></tr>
+  <tr><td>Registers + shared memory (SRAM)</td><td class="num">~256 KB + 228 KB per SM</td><td class="num">tens of TB/s aggregate</td><td>Tiles of weights/activations currently being multiplied</td></tr>
+  <tr><td>L2 cache</td><td class="num">50 MB</td><td class="num">~10 TB/s-class</td><td>Recently used data shared between SMs</td></tr>
+  <tr><td>HBM3</td><td class="num">80 GB</td><td class="num">3.35 TB/s</td><td>Weights, KV cache, activations</td></tr>
+  <tr><td>CPU DRAM (via PCIe Gen5)</td><td class="num">0.5–2 TB</td><td class="num">~64 GB/s per direction</td><td>Offloaded KV, model staging during load</td></tr>
+  <tr><td>NVMe SSD</td><td class="num">many TB</td><td class="num">~3–14 GB/s</td><td>Model files, cold KV-cache tiers</td></tr>
+</table></div>
+
+<h2><span class="sec">6.3</span>Kernel fusion: fewer trips to the warehouse</h2>
+<p>Consider a tiny piece of a transformer: <code>y = gelu(x @ W + b)</code>. Written naïvely in PyTorch, that's three kernels. Each one reads its input from HBM and writes its output back to HBM, so the intermediate results take round trips they never needed. A <b>fused kernel</b> does all three steps while the data sits in SRAM, writing only the final result.</p>
+
+<div class="figure wide">
+  <div class="fig-head"><span class="label">FIG 6.2</span><span class="title">Unfused vs. fused kernels</span><span class="badge">animated</span></div>
+  <div class="stage"><canvas id="fu"></canvas></div>
+  <div class="controls">
+    <div class="seg" id="fu-mode"><button data-v="0" class="on">Unfused (3 kernels)</button><button data-v="1">Fused (1 kernel)</button></div>
+  </div>
+  <div class="caption"><b>Element-wise operations are almost pure memory traffic.</b> Adding a bias or applying an activation does ~1 FLOP per element loaded — far below the ridge point. Fusing them into the matmul's epilogue removes the round trips entirely. Production engines fuse aggressively: RMSNorm + residual add, QKV projections + rotary embeddings, attention (Chapter 10), sampling.</div>
+</div>
+
+<h2><span class="sec">6.4</span>Launch overhead and CUDA graphs</h2>
+<p>Every kernel is launched by the CPU, which costs a few microseconds. A decode step of a 32-layer model might run several hundred kernels. When the batch is small, each kernel finishes in a few microseconds too — so the GPU ends up waiting on the CPU, and you see gaps in the timeline.</p>
+<p><b>CUDA graphs</b> fix this by recording the whole sequence of kernels once and replaying it with a single launch. Engines like vLLM capture graphs for a set of common batch sizes at startup; <code>torch.compile</code> can do it too (<code>mode="reduce-overhead"</code>).</p>
+
+<div class="figure wide">
+  <div class="fig-head"><span class="label">FIG 6.3</span><span class="title">CPU launch timeline vs. GPU execution, one small-batch decode step</span><span class="badge">animated</span></div>
+  <div class="stage"><canvas id="cg"></canvas></div>
+  <div class="controls">
+    <div class="seg" id="cg-mode"><button data-v="0" class="on">Eager launches</button><button data-v="1">CUDA graph replay</button></div>
+  </div>
+  <div class="caption"><b>Gaps = wasted GPU time.</b> In eager mode the GPU idles while the CPU prepares each launch. With a captured graph, kernels run back-to-back. This matters most for small batches and small models, where kernels are shortest. (Python-side scheduling overhead between steps matters for the same reason — engines overlap CPU scheduling with GPU execution.)</div>
+</div>
+
+<h2><span class="sec">6.5</span>Number formats and tensor-core generations</h2>
+<p>Tensor cores get faster with each generation mainly by supporting <em>smaller number formats</em>: each halving of bits roughly doubles throughput and halves memory traffic.</p>
+<div class="table-wrap"><table>
+  <tr><th>Generation</th><th>Example</th><th>New low-precision formats</th></tr>
+  <tr><td>Ampere (2020)</td><td>A100</td><td>BF16, TF32, INT8 (sparse INT4)</td></tr>
+  <tr><td>Ada (2022)</td><td>L4, L40S</td><td>FP8</td></tr>
+  <tr><td>Hopper (2022)</td><td>H100, H200</td><td>FP8 (E4M3 / E5M2), Transformer Engine</td></tr>
+  <tr><td>Blackwell (2024–25)</td><td>B200, GB200</td><td>FP4 / FP6, micro-scaling formats (MXFP4, NVFP4)</td></tr>
+</table></div>
+
+<h2><span class="sec">6.6</span>Choosing a GPU</h2>
+<p>For inference, ask three questions in this order: <b>1)</b> Does the model + KV cache fit in memory (across how many GPUs)? <b>2)</b> What memory bandwidth do I get per dollar (decode speed)? <b>3)</b> What FLOPs do I get per dollar (prefill speed, big batches)?</p>
+<div class="table-wrap"><table>
+  <tr><th>GPU</th><th>Memory</th><th>Bandwidth</th><th>Dense BF16</th><th>Good for</th></tr>
+  <tr><td>NVIDIA L4</td><td class="num">24 GB</td><td class="num">0.3 TB/s</td><td class="num">~121 TF</td><td>Small models (≤ 8B quantized), embeddings, cheap scale-out</td></tr>
+  <tr><td>NVIDIA L40S</td><td class="num">48 GB</td><td class="num">0.86 TB/s</td><td class="num">~362 TF</td><td>7–34B models, prefill-heavy work, PCIe servers</td></tr>
+  <tr><td>NVIDIA A100 80GB</td><td class="num">80 GB</td><td class="num">2.0 TB/s</td><td class="num">312 TF</td><td>Workhorse; widely available</td></tr>
+  <tr><td>NVIDIA H100 SXM</td><td class="num">80 GB</td><td class="num">3.35 TB/s</td><td class="num">989 TF</td><td>FP8 serving of 8B–70B+; default high-end choice</td></tr>
+  <tr><td>NVIDIA H200</td><td class="num">141 GB</td><td class="num">4.8 TB/s</td><td class="num">989 TF</td><td>Long contexts, big KV caches, 70B on one GPU</td></tr>
+  <tr><td>NVIDIA B200</td><td class="num">~180–192 GB</td><td class="num">~8 TB/s</td><td class="num">~2.25 PF</td><td>Frontier-scale and FP4 serving</td></tr>
+  <tr><td>AMD MI300X</td><td class="num">192 GB</td><td class="num">5.3 TB/s</td><td class="num">~1.3 PF</td><td>Large models on fewer GPUs (ROCm stack)</td></tr>
+</table></div>
+<p style="font-size:14px;color:var(--muted)">Approximate vendor figures for dense (non-sparse) tensor math. Cloud availability and prices change constantly — benchmark before committing.</p>
+
+<div class="callout example">
+  <div class="tag">● Real world</div>
+  <p>A team serving an 8B model for a high-volume classification API found that a fleet of L4s beat H100s on <b>cost per request</b>: their prompts were short, outputs were ~5 tokens, and the model in INT8 fit comfortably in 24 GB. Meanwhile, their 70B chat model only made economic sense on H100/H200 with FP8, where bandwidth per dollar was far better. <b>There's no universally best GPU — only the best fit for a workload.</b></p>
+</div>
+
+<h2><span class="sec">6.7</span>Interconnects</h2>
+<p>When a model spans several GPUs (Chapter 12), they exchange data every layer. Inside a server, <b>NVLink</b> connects GPUs at ~900 GB/s per GPU (H100) — fast enough to split a model across 8 GPUs. Between servers, traffic goes over InfiniBand or Ethernet at ~50–100 GB/s per GPU. That 10× gap is why we split models <em>within</em> a node first.</p>
+
+<h2><span class="sec">6.8</span>Profiling: don't trust "100% utilization"</h2>
+<p><code>nvidia-smi</code>'s "GPU-Util" only measures whether <em>any</em> kernel was running — a memory-bound kernel using 2% of the tensor cores shows as 100%. To see what's really happening, use a profiler:</p>
+<pre data-title="python · profile_decode.py"><code class="py">
+import torch
+from torch.profiler import profile, ProfilerActivity
+
+with profile(activities=[ProfilerActivity.CPU, ProfilerActivity.CUDA]) as prof:
+    with torch.no_grad():
+        for _ in range(20):                       # 20 decode steps
+            out = model(next_id, past_key_values=past, use_cache=True)
+            past = out.past_key_values
+            next_id = out.logits[:, -1:].argmax(-1)
+
+print(prof.key_averages().table(sort_by="cuda_time_total", row_limit=12))
+prof.export_chrome_trace("decode_trace.json")    # open in chrome://tracing or Perfetto
+</code></pre>
+<p>Look for: which kernels dominate (usually GEMMs and attention), gaps between kernels (launch/CPU overhead), and achieved memory bandwidth vs. peak. For deeper analysis, NVIDIA Nsight Systems (timeline) and Nsight Compute (per-kernel roofline) are the standard tools.</p>
+
+<div class="takeaways">
+  <h3>Key takeaways</h3>
+  <ul>
+    <li>Tensor cores do the math; HBM feeds them. In decode, the feed rate (bandwidth) is the limit.</li>
+    <li>On-chip SRAM is ~10× faster than HBM but ~1,000,000× smaller. Fast kernels keep data on-chip.</li>
+    <li>Fusion removes HBM round trips; CUDA graphs remove CPU launch gaps.</li>
+    <li>Lower-precision formats (FP8, FP4) double throughput per generation of hardware.</li>
+    <li>Pick GPUs by: fits in memory → bandwidth per $ → FLOPs per $. Then measure.</li>
+  </ul>
+</div>
+
+<div class="quiz-block">
+  <h3>Check yourself</h3>
+  <div class="quiz" data-answer="3">
+    <div class="q">1. Why does fusing "matmul + bias + GELU" speed things up?</div>
+    <div class="opts"><button>It reduces the number of FLOPs</button><button>It uses CUDA cores instead of tensor cores</button><button>It increases HBM bandwidth</button><button>It removes intermediate writes/reads to HBM</button></div>
+    <div class="explain">The FLOPs are the same; the saving is memory traffic for the intermediate tensors.</div>
+  </div>
+  <div class="quiz" data-answer="1">
+    <div class="q">2. CUDA graphs help most when…</div>
+    <div class="opts"><button>Prompts are very long</button><button>Batches are small and kernels are short, so launch overhead dominates</button><button>The model doesn't fit in memory</button><button>You use FP4</button></div>
+    <div class="explain">Short kernels leave the GPU idle between CPU launches; graph replay removes those gaps.</div>
+  </div>
+  <div class="quiz" data-answer="0">
+    <div class="q">3. You must serve a 70B model at FP8 with long contexts on a single GPU. Which is the best fit?</div>
+    <div class="opts"><button>H200 (141 GB)</button><button>L4 (24 GB)</button><button>A100 40 GB</button><button>L40S (48 GB)</button></div>
+    <div class="explain">70 GB of weights + lots of KV cache needs the H200's 141 GB.</div>
+  </div>
+</div>
+
+<nav id="chapter-nav"></nav>
+</article></main>
+<script src="../assets/book.js"></script>
+<script>
+/* ---------------- FIG 6.1: memory hierarchy pipes ---------------- */
+(function () {
+  const LV = [
+    { k: "Tensor cores", cap: "compute", bw: null },
+    { k: "SRAM / registers", cap: "~60 MB total", bw: 30000 },
+    { k: "L2 cache", cap: "50 MB", bw: 10000 },
+    { k: "HBM3", cap: "80 GB", bw: 3350 },
+    { k: "CPU DRAM", cap: "~1 TB", bw: 64 },
+    { k: "NVMe SSD", cap: "~10s of TB", bw: 7 },
+  ];
+  const lbl = ["", "~30 TB/s", "~10 TB/s", "3.35 TB/s", "64 GB/s (PCIe)", "~7 GB/s"];
+  Book.canvas(document.getElementById("mh"), {
+    height: 470,
+    draw(ctx, w, h, t) {
+      const C = Book.colors();
+      const n = LV.length;
+      const bw = Math.min(230, w * 0.5), bh = 46;
+      const bx = Math.max(16 + bw / 2, w * 0.32);
+      const pos = (i) => [bx, 34 + i * (h - 68) / (n - 1)];
+      const desc = ["does the math", "per-SM workbench", "shared by all SMs", "weights + KV cache live here", "offload tier", "model files, cold cache"];
+      for (let i = 1; i < n; i++) {
+        const [x1, y1] = pos(i - 1), [x2, y2] = pos(i);
+        const speed = Math.log10(LV[i].bw) / 4.5;
+        const width = 3 + 10 * Math.log10(LV[i].bw) / 4.5;
+        const ay = y1 + bh / 2, by = y2 - bh / 2;
+        Book.line(ctx, x1, ay, x2, by, Book.alpha(C.teal, 0.2), width);
+        for (let k = 0; k < 3; k++) {
+          const p = ((t * speed * 0.8 + k / 3) % 1);
+          ctx.beginPath(); ctx.arc(x1, Book.lerp(by, ay, p), Math.max(2, width / 2.4), 0, 7); ctx.fillStyle = C.teal; ctx.fill();
+        }
+        Book.text(ctx, lbl[i], x1 + 16, (ay + by) / 2, { size: 11.5, weight: 650, color: C.teal, mono: true });
+      }
+      LV.forEach((L, i) => {
+        const [x, y] = pos(i);
+        const core = i === 0;
+        Book.box(ctx, x - bw / 2, y - bh / 2, bw, bh, 12, core ? Book.alpha(C.accent, 0.15) : C.surface2, core ? C.accent : C.line2, core ? 2 : 1);
+        if (core) for (let a = 0; a < 6; a++) { ctx.fillStyle = Math.sin(t * 9 + a * 2) > 0 ? C.accent : Book.alpha(C.accent, 0.25); ctx.fillRect(x + bw / 2 - 66 + a * 9, y - 4, 7, 7); }
+        Book.text(ctx, L.k, x - bw / 2 + 14, y - 7, { weight: 700, size: 13 });
+        Book.text(ctx, L.cap, x - bw / 2 + 14, y + 11, { size: 11, color: C.muted });
+        if (w - (x + bw / 2) > 120) Book.text(ctx, desc[i], x + bw / 2 + 16, y, { size: 12, color: C.ink2 });
+      });
+      if (w > 520) {
+        Book.text(ctx, "▲ on-chip: tiny & fast", w - 16, 20, { size: 11.5, color: C.accent, align: "right", weight: 650 });
+        Book.text(ctx, "▼ off-chip: huge & slow", w - 16, h - 14, { size: 11.5, color: C.muted, align: "right", weight: 650 });
+      }
+    },
+  });
+})();
+
+/* ---------------- FIG 6.2: fusion ---------------- */
+(function () {
+  let fused = false;
+  const fu = Book.canvas(document.getElementById("fu"), {
+    height: 270,
+    draw(ctx, w, h, T) {
+      const C = Book.colors();
+      const ops = fused ? [["matmul + bias + GELU", 1]] : [["matmul", 1], ["+ bias", 0.25], ["GELU", 0.25]];
+      // trips: unfused 3 kernels each read+write = 6 HBM transfers; fused = 2
+      const trips = fused ? [["read x, W", 0], ["write y", 0]] : [["read x, W", 0], ["write t1", 0], ["read t1", 1], ["write t2", 1], ["read t2", 2], ["write y", 2]];
+      const per = 0.7, cyc = trips.length * per + 1.2, t = T % cyc;
+      const cur = Math.floor(t / per), f = (t % per) / per;
+      const hbmY = h - 60, chipY = 30, chipH = 110;
+      Book.box(ctx, 16, hbmY, w - 32, 40, 10, Book.alpha(C.indigo, 0.12), C.indigo);
+      Book.text(ctx, "HBM (off-chip)", 28, hbmY + 20, { weight: 700, size: 12.5, color: C.indigo });
+      Book.box(ctx, 16, chipY, w - 32, chipH, 12, Book.alpha(C.accent, 0.05), C.line2);
+      Book.text(ctx, "GPU chip · SRAM", 28, chipY + 14, { weight: 700, size: 12, color: C.muted });
+      const kw = Math.min(200, (w - 60) / ops.length - 16);
+      const kx = (i) => 16 + (w - 32) * (i + 0.5) / ops.length;
+      ops.forEach(([name], i) => {
+        const active = cur < trips.length && trips[cur][1] === i;
+        Book.box(ctx, kx(i) - kw / 2, chipY + 36, kw, 56, 10, active ? Book.alpha(C.accent, 0.2) : C.surface, active ? C.accent : C.line2, active ? 2 : 1);
+        Book.text(ctx, name, kx(i), chipY + 58, { weight: 700, size: 13, align: "center", color: active ? C.accent : C.ink });
+        Book.text(ctx, "kernel " + (i + 1), kx(i), chipY + 77, { size: 10.5, align: "center", color: C.muted });
+      });
+      // moving packets
+      let done = 0;
+      trips.forEach(([lbl, k], i) => {
+        if (i < cur) done++;
+        if (i !== cur || cur >= trips.length) return;
+        const reading = lbl.startsWith("read");
+        const x = kx(k) + (reading ? -18 : 18);
+        const y0 = reading ? hbmY : chipY + 92, y1 = reading ? chipY + 92 : hbmY;
+        const y = Book.lerp(y0, y1, Book.ease(f));
+        Book.arrow(ctx, x, y0, x, y1, Book.alpha(reading ? C.teal : C.accent, 0.4), 2);
+        Book.box(ctx, x - 9, y - 9, 18, 18, 4, reading ? C.teal : C.accent);
+        Book.text(ctx, lbl, x + 16, (chipY + 92 + hbmY) / 2, { size: 11.5, weight: 650, color: reading ? C.teal : C.accent });
+      });
+      if (cur >= trips.length) done = trips.length;
+      Book.text(ctx, "HBM transfers: " + done + " / " + trips.length + (fused ? "   (intermediates never leave the chip)" : "   (t1, t2 make useless round trips)"), w / 2, h - 8, { size: 12.5, weight: 700, align: "center", mono: true, color: fused ? C.green : C.ink2 });
+    },
+  });
+  Book.seg(document.getElementById("fu-mode"), (v) => { fused = v === "1"; fu.t = 0; });
+})();
+
+/* ---------------- FIG 6.3: CUDA graphs ---------------- */
+(function () {
+  let graph = false;
+  const N = 14, LAUNCH = 5, KER = 3.2; // microseconds
+  const cg = Book.canvas(document.getElementById("cg"), {
+    height: 210,
+    draw(ctx, w, h, T) {
+      const C = Book.colors();
+      const total = graph ? 8 + N * KER : N * LAUNCH + KER + 2;
+      const axis = N * LAUNCH + KER + 6;
+      const cyc = 4.5, t = (T % cyc) / (cyc - 0.8);
+      const now = Math.min(t, 1) * axis;
+      const L = 70, R = w - 16, X = (us) => L + (R - L) * us / axis;
+      Book.text(ctx, "CPU", 14, 52, { weight: 700, size: 13 });
+      Book.text(ctx, "GPU", 14, 112, { weight: 700, size: 13 });
+      Book.box(ctx, L, 40, R - L, 24, 5, C.bg2); Book.box(ctx, L, 100, R - L, 24, 5, C.bg2);
+      let gpuEnd = 0, busy = 0;
+      if (graph) {
+        const a = 0, b = 6;
+        if (now > a) Book.box(ctx, X(a), 40, X(Math.min(now, b)) - X(a), 24, 4, C.indigo);
+        if (now > b) Book.text(ctx, "1 graph launch", X(a) + 4, 52, { size: 10.5, color: "#fff", weight: 650 });
+        for (let i = 0; i < N; i++) {
+          const s = 8 + i * KER, e = s + KER - 0.15;
+          if (now > s) { Book.box(ctx, X(s), 100, Math.max(1, X(Math.min(now, e)) - X(s)), 24, 3, C.palette[i % 4]); busy += Math.max(0, Math.min(now, e) - s); }
+        }
+        gpuEnd = 8 + N * KER;
+      } else {
+        for (let i = 0; i < N; i++) {
+          const ls = i * LAUNCH, le = ls + LAUNCH - 0.4;
+          if (now > ls) Book.box(ctx, X(ls), 40, Math.max(1, X(Math.min(now, le)) - X(ls)), 24, 3, Book.alpha(C.indigo, 0.75));
+          const s = le, e = s + KER - 0.15;
+          if (now > s) { Book.box(ctx, X(s), 100, Math.max(1, X(Math.min(now, e)) - X(s)), 24, 3, C.palette[i % 4]); busy += Math.max(0, Math.min(now, e) - s); }
+        }
+        gpuEnd = N * LAUNCH + KER;
+      }
+      Book.line(ctx, X(now), 30, X(now), 134, Book.alpha(C.ink, 0.5), 1, [3, 3]);
+      const el = Math.min(now, gpuEnd);
+      Book.text(ctx, "step time: " + (now >= gpuEnd ? gpuEnd.toFixed(0) : "…") + " µs   ·   GPU busy " + (el > 0 ? Math.round(busy / el * 100) : 0) + "%", L, 160, { size: 13, weight: 700, mono: true, color: graph ? C.green : C.accent });
+      Book.text(ctx, "(illustrative: " + N + " kernels of ~" + KER + " µs, ~" + LAUNCH + " µs CPU launch cost each)", L, 184, { size: 11, color: C.muted });
+    },
+  });
+  Book.seg(document.getElementById("cg-mode"), (v) => { graph = v === "1"; cg.t = 0; });
+})();
+</script>
+</body>
+</html>

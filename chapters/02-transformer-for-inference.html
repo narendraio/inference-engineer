@@ -1,0 +1,385 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>The Transformer, From the Serving Seat — The Inference Engineer</title>
+<script>try{var t=localStorage.getItem('ieb-theme');if(t==='light'||t==='dark')document.documentElement.dataset.theme=t}catch(e){}</script>
+<link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=EB+Garamond:ital,wght@0,400;0,500;0,600;0,700;1,400;1,500;1,600&family=Inter:wght@400;500;600&family=IBM+Plex+Mono:wght@400;500;600&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="../assets/book.css">
+</head>
+<body data-root="../" data-chapter="2">
+<main class="main"><article class="content">
+
+<header class="chapter-hero">
+  <div class="bignum">02</div>
+  <div class="kicker">Chapter 2 · Foundations</div>
+  <h1>The Transformer, From the Serving Seat</h1>
+  <p class="lead">You don't need to know how to train a transformer to serve one well. You need to know what it computes, in what order, how much memory each piece needs — and that it produces exactly one token per full pass.</p>
+  <div class="meta"><span>⏱ 20 min read</span><span>▶ 3 interactives</span></div>
+</header>
+
+<div class="objectives">
+  <h4>By the end of this chapter you will</h4>
+  <ul>
+    <li>Describe the path from token IDs to next-token probabilities.</li>
+    <li>Understand the <b>autoregressive loop</b> and why it makes generation sequential.</li>
+    <li>Know what attention computes, and why the <b>causal mask</b> enables caching.</li>
+    <li>Count a model's parameters and estimate its FLOPs per token (≈ 2 × params).</li>
+  </ul>
+</div>
+
+<h2><span class="sec">2.1</span>The 30-second transformer</h2>
+<p>A decoder-only LLM (GPT, Llama, Qwen, Mistral, DeepSeek…) is a pipeline of surprisingly few kinds of operations:</p>
+<ol>
+  <li><b>Embedding lookup.</b> Each token ID picks a row from a big table, giving a vector of size <code>d_model</code> (e.g. 4096). This vector is the token's "hidden state".</li>
+  <li><b>N identical layers</b> (32 for Llama-3-8B, 80 for Llama-3-70B). Each layer has two sub-blocks:
+    <ul>
+      <li><b>Attention</b> — lets each token gather information from the tokens before it.</li>
+      <li><b>MLP</b> (feed-forward network) — transforms each token's vector independently. This is where most parameters live.</li>
+    </ul>
+    Both are wrapped in a normalization (RMSNorm) and a <em>residual connection</em> that adds the block's output back onto its input.</li>
+  <li><b>LM head.</b> The last hidden state is multiplied by a <code>d_model × vocab</code> matrix to produce one score — a <em>logit</em> — for every token in the vocabulary (≈128k for Llama 3).</li>
+  <li><b>Sampling.</b> Logits become probabilities, and one token is chosen (Chapter 3).</li>
+</ol>
+<p>That's it. Everything else in this book is about doing those steps faster, for more people, with less memory.</p>
+
+<h2><span class="sec">2.2</span>The autoregressive loop</h2>
+<p>The model produces <b>one token per forward pass</b>. To write a 500-token answer, the model runs 500 times, each time taking everything so far as input and appending the new token. This is called <em>autoregressive</em> generation, and it is the single most important fact about LLM inference: <b>generation is inherently sequential</b>. You cannot compute token 10 before token 9 exists.</p>
+
+<div class="figure wide">
+  <div class="fig-head"><span class="label">FIG 2.1</span><span class="title">One forward pass → one token → feed it back</span><span class="badge">animated</span></div>
+  <div class="stage"><canvas id="ar"></canvas></div>
+  <div class="controls">
+    <button class="btn" id="ar-toggle">⏸ Pause</button>
+    <button class="btn" id="ar-restart">↺ Restart</button>
+    <span style="font-size:13px;color:var(--muted)">Each loop = one full pass through every layer.</span>
+  </div>
+  <div class="caption"><b>Watch the glow climb the stack.</b> Tokens are embedded, flow through every layer, and the LM head produces a probability for every word in the vocabulary. One token is picked and appended — then the whole thing runs again. A 32-layer model does 32 attention + 32 MLP blocks <em>per generated token</em>.</div>
+</div>
+
+<div class="callout analogy">
+  <div class="tag">◆ Analogy</div>
+  <p>It's like writing a story where, before adding each new word, you must re-read the entire committee report of 32 departments. The departments are fast — but there's no skipping ahead. Chapter 5 shows how a "cache" means they only have to look at the <em>new</em> word each time.</p>
+</div>
+
+<h2><span class="sec">2.3</span>Inside one layer</h2>
+<p>Let's follow the shapes, since memory and speed are all about shapes. Say we have a batch of <code>B</code> sequences, each with <code>S</code> tokens, hidden size <code>d</code>.</p>
+<div class="table-wrap"><table>
+  <tr><th>Step</th><th>Operation</th><th>Shape</th></tr>
+  <tr><td>Input</td><td>hidden states</td><td class="num">[B, S, d]</td></tr>
+  <tr><td>Q, K, V projections</td><td>three matrix multiplies</td><td class="num">[B, S, heads, head_dim]</td></tr>
+  <tr><td>Scores</td><td>Q · Kᵀ / √head_dim, causal mask</td><td class="num">[B, heads, S, S]</td></tr>
+  <tr><td>Weights</td><td>softmax over last dim</td><td class="num">[B, heads, S, S]</td></tr>
+  <tr><td>Mix</td><td>weights · V, then output projection</td><td class="num">[B, S, d]</td></tr>
+  <tr><td>MLP</td><td>up + gate (d → ffn), activation, down (ffn → d)</td><td class="num">[B, S, d]</td></tr>
+</table></div>
+
+<p>In code, single-head attention is just a few lines:</p>
+<pre data-title="python · attention in numpy"><code class="py">
+import numpy as np
+
+def softmax(x, axis=-1):
+    x = x - x.max(axis=axis, keepdims=True)      # for numerical stability
+    e = np.exp(x)
+    return e / e.sum(axis=axis, keepdims=True)
+
+def causal_attention(X, Wq, Wk, Wv):
+    Q, K, V = X @ Wq, X @ Wk, X @ Wv            # [S, d_head] each
+    scores = Q @ K.T / np.sqrt(Q.shape[-1])     # [S, S]: how much token i "looks at" token j
+    S = scores.shape[0]
+    mask = np.triu(np.ones((S, S)), k=1)        # 1s above the diagonal = the future
+    scores = np.where(mask == 1, -np.inf, scores)
+    return softmax(scores) @ V                  # weighted mix of earlier tokens' values
+</code></pre>
+
+<div class="callout insight">
+  <div class="tag">★ Key idea · the causal mask</div>
+  <p>Token <i>i</i> may only look at tokens <i>0…i</i>. That means once a token has been processed, its keys and values <b>never change</b> — future tokens can't affect them. This one property is what lets us cache them (the KV cache, Chapter 5) and turn generation from quadratic to linear work.</p>
+</div>
+
+<h2><span class="sec">2.4</span>What attention "looks at"</h2>
+<p>Attention computes, for each token, a set of weights over all earlier tokens: how much information to pull from each. Different heads learn different patterns — some track the previous word, some track syntax, some resolve references. Hover or tap a word below to see where it attends (illustrative weights).</p>
+
+<div class="figure">
+  <div class="fig-head"><span class="label">FIG 2.2</span><span class="title">Causal attention: who looks at whom</span><span class="badge">interactive</span></div>
+  <div class="stage"><canvas id="attn"></canvas></div>
+  <div class="controls">
+    <span style="font-size:14px">Last word:</span>
+    <div class="seg" id="attn-end"><button data-v="tired" class="on">…too tired</button><button data-v="wide">…too wide</button></div>
+    <span style="font-size:13px;color:var(--muted)">Tap a word to make it the query.</span>
+  </div>
+  <div class="caption"><b>Try "it".</b> With "too tired", <i>it</i> attends mostly to <i>animal</i>; switch the ending to "too wide" and the same head shifts to <i>street</i>. Notice a word can never attend to anything on its right — that's the causal mask.</div>
+</div>
+
+<h2><span class="sec">2.5</span>Where the parameters (and FLOPs) live</h2>
+<p>For inference, two numbers about a model matter most: <b>how many bytes</b> its weights take (memory, and how much must be read per step) and <b>how many FLOPs</b> each token costs. Both come from the parameter count.</p>
+
+<div class="figure">
+  <div class="fig-head"><span class="label">FIG 2.3</span><span class="title">Parameter breakdown of real models</span><span class="badge">interactive</span></div>
+  <div class="controls" style="border-top:0;border-bottom:1px solid var(--line)">
+    <div class="seg" id="pm">
+      <button data-v="q05">Qwen2.5-0.5B</button><button data-v="m7" >Mistral-7B</button><button data-v="l8" class="on">Llama-3.1-8B</button><button data-v="l70">Llama-3.1-70B</button>
+    </div>
+  </div>
+  <div class="stage" id="pm-out" style="padding:18px 20px"></div>
+  <div class="readout" id="pm-read"></div>
+</div>
+
+<p>Two rules of thumb fall out of this:</p>
+<div class="formula">FLOPs per token ≈ <span class="v">2 × N<sub>params</sub></span><small>Each weight is used in one multiply and one add per token. Llama-3-8B: ≈ 16 GFLOPs per token (attention over long contexts adds more).</small></div>
+<div class="formula">Weight bytes = <span class="v">N<sub>params</sub> × bytes per param</span><small>BF16/FP16 = 2 bytes · FP8/INT8 = 1 byte · INT4 = 0.5 bytes. An 8B model is ≈ 16 GB in BF16.</small></div>
+
+<div class="callout example">
+  <div class="tag">● Real world</div>
+  <p>When a team says "we can serve a 70B model on one H100 with FP8", you can now check it in your head: 70B × 1 byte ≈ 70 GB of weights on an 80 GB card. It fits — but leaves only ~10 GB for the KV cache and activations, which caps how many users can be served at once. That tension drives Chapters 5, 8 and 9.</p>
+</div>
+
+<h2><span class="sec">2.6</span>A decoding loop you can read</h2>
+<p><code>model.generate()</code> hides the loop. Here it is, written out. Note that <b>only the last position's logits</b> are used — the model computes logits for every position, but we only need the prediction after the final token.</p>
+<pre data-title="python · greedy_loop.py"><code class="py">
+import torch
+from transformers import AutoTokenizer, AutoModelForCausalLM
+
+mid = "Qwen/Qwen2.5-0.5B-Instruct"
+tok = AutoTokenizer.from_pretrained(mid)
+model = AutoModelForCausalLM.from_pretrained(mid, torch_dtype=torch.bfloat16)
+
+ids = tok("The cat sat on the", return_tensors="pt").input_ids   # [1, S]
+for step in range(10):
+    with torch.no_grad():
+        logits = model(ids, use_cache=False).logits              # [1, S, vocab]  <- full recompute!
+    next_id = logits[0, -1].argmax()                             # only the LAST position matters
+    ids = torch.cat([ids, next_id.view(1, 1)], dim=1)            # append and repeat
+print(tok.decode(ids[0]))
+</code></pre>
+<div class="callout warn">
+  <div class="tag">▲ Watch out</div>
+  <p>This loop re-processes the <em>entire</em> sequence on every step. Generating <i>n</i> tokens costs roughly 1 + 2 + … + n token-passes ≈ n²/2. For a 2,000-token answer that's ~2 million token-passes instead of 2,000. Every real engine avoids this with the KV cache — we'll build it in Chapter 5.</p>
+</div>
+
+<div class="takeaways">
+  <h3>Key takeaways</h3>
+  <ul>
+    <li>An LLM = embedding → N × (attention + MLP) → LM head → logits over the vocabulary.</li>
+    <li>Generation is <b>autoregressive</b>: one full forward pass per output token, strictly in order.</li>
+    <li>Attention mixes information from earlier tokens; the <b>causal mask</b> means past keys/values never change.</li>
+    <li>MLPs hold roughly two-thirds of the parameters; embeddings/LM head matter for small models with big vocabularies.</li>
+    <li>FLOPs/token ≈ 2 × params; weight bytes = params × bytes-per-param. Memorize both.</li>
+  </ul>
+</div>
+
+<div class="quiz-block">
+  <h3>Check yourself</h3>
+  <div class="quiz" data-answer="1">
+    <div class="q">1. Why can't an LLM generate token 50 and token 51 at the same time (without tricks)?</div>
+    <div class="opts"><button>GPUs can only run one kernel at a time</button><button>Token 51's input includes token 50, which doesn't exist yet</button><button>The vocabulary is too large</button><button>Attention is not parallelizable</button></div>
+    <div class="explain">Autoregression: each token is conditioned on all previous ones. (Chapter 11's speculative decoding works around this by guessing.)</div>
+  </div>
+  <div class="quiz" data-answer="2">
+    <div class="q">2. Roughly how many FLOPs does a 70B-parameter model spend per generated token (ignoring attention)?</div>
+    <div class="opts"><button>70 million</button><button>70 billion</button><button>140 billion</button><button>140 trillion</button></div>
+    <div class="explain">≈ 2 × 70B = 140 GFLOPs per token.</div>
+  </div>
+  <div class="quiz" data-answer="0">
+    <div class="q">3. What property of the transformer allows past keys and values to be cached?</div>
+    <div class="opts"><button>The causal mask — earlier tokens never attend to later ones</button><button>Residual connections</button><button>RMSNorm</button><button>The MLP's activation function</button></div>
+    <div class="explain">Because a token's K and V only depend on itself and earlier tokens, they're fixed once computed.</div>
+  </div>
+</div>
+
+<nav id="chapter-nav"></nav>
+</article></main>
+<script src="../assets/book.js"></script>
+<script>
+/* ---------------- FIG 2.1: autoregressive loop ---------------- */
+(function () {
+  const BASE = ["The", " cat", " sat", " on", " the"];
+  const STEPS = [
+    [[" mat", .62], [" floor", .14], [" couch", .09], [" roof", .06], [" bed", .05]],
+    [[" and", .41], [".", .33], [",", .12], [" while", .07], [" all", .04]],
+    [[" purred", .48], [" slept", .22], [" looked", .10], [" waited", .08], [" stared", .06]],
+    [[".", .71], [" happily", .10], [" softly", .08], ["!", .05], [" loudly", .03]],
+  ];
+  const SP = 3.4, LAYERS = 6;
+  const ar = Book.canvas(document.getElementById("ar"), {
+    height: (w) => (w < 620 ? 500 : 430),
+    draw(ctx, w, h, T) {
+      const C = Book.colors();
+      const narrow = w < 620;
+      const total = SP * STEPS.length + 1.2;
+      const t = T % total;
+      const step = Math.min(Math.floor(t / SP), STEPS.length);
+      const p = step < STEPS.length ? (t - step * SP) / SP : 1; // phase within step
+      const seq = BASE.concat(STEPS.slice(0, step).map((s) => s[0][0]));
+      const fs = narrow ? 11 : 13;
+      // input row
+      ctx.font = '500 ' + fs + 'px "IBM Plex Mono", monospace';
+      const widths = seq.map((s) => ctx.measureText(s.trim()).width + 12);
+      const totalW = widths.reduce((a, b) => a + b, 0) + (seq.length - 1) * 5;
+      const iy = h - 34;
+      let x = Math.max(10, (narrow ? w / 2 : w * 0.38) - totalW / 2);
+      const chips = [];
+      seq.forEach((s, i) => {
+        const isNew = i >= BASE.length;
+        Book.box(ctx, x, iy - 13, widths[i], 26, 6, Book.alpha(isNew ? C.accent : C.indigo, 0.15), isNew ? C.accent : null);
+        Book.text(ctx, s.trim(), x + widths[i] / 2, iy, { mono: true, size: fs, align: "center", color: isNew ? C.accent : C.ink });
+        chips.push(x + widths[i] / 2);
+        x += widths[i] + 5;
+      });
+      Book.text(ctx, "input tokens", 12, iy - 26, { size: 11, color: C.muted });
+      // layer stack
+      const sx = narrow ? w / 2 : w * 0.38, sw = narrow ? w * 0.78 : Math.min(320, w * 0.42);
+      const top = narrow ? 160 : 70, bot = h - 92;
+      const lh = (bot - top) / (LAYERS + 1);
+      const climb = Book.clamp((p - 0.1) / 0.5, 0, 1); // glow position
+      // embedding bars
+      chips.forEach((cx) => {
+        for (let k = 0; k < 4; k++) {
+          const on = p > 0.02 && p < 0.65;
+          ctx.fillStyle = Book.alpha(C.indigo, on ? 0.25 + 0.5 * Math.abs(Math.sin(cx + k + T * 3)) : 0.15);
+          ctx.fillRect(cx - 4 + k * 2.5 - 2, bot + 8 + k * 0, 2, 14);
+        }
+      });
+      Book.text(ctx, "embeddings", sx + sw / 2 + 8, bot + 15, { size: 11, color: C.muted });
+      for (let i = 0; i < LAYERS; i++) {
+        const y = bot - (i + 1) * lh;
+        const lit = step < STEPS.length && Math.abs(climb * LAYERS - (i + 0.5)) < 0.7;
+        const hw = (sw - 8) / 2;
+        Book.box(ctx, sx - sw / 2, y, hw, lh - 8, 8, lit ? Book.alpha(C.teal, 0.25) : C.surface2, lit ? C.teal : C.line2, lit ? 2 : 1);
+        Book.box(ctx, sx - sw / 2 + hw + 8, y, hw, lh - 8, 8, lit ? Book.alpha(C.amber, 0.25) : C.surface2, lit ? C.amber : C.line2, lit ? 2 : 1);
+        Book.text(ctx, "Attention", sx - sw / 2 + hw / 2, y + (lh - 8) / 2, { size: 12, weight: 600, align: "center", color: lit ? C.teal : C.ink2 });
+        Book.text(ctx, "MLP", sx + 4 + hw / 2, y + (lh - 8) / 2, { size: 12, weight: 600, align: "center", color: lit ? C.amber : C.ink2 });
+        if (i === LAYERS - 2) Book.text(ctx, "⋮", sx - sw / 2 - 14, y + lh / 2, { size: 16, color: C.muted, align: "center" });
+      }
+      Book.text(ctx, "× 32 layers", sx - sw / 2, bot - LAYERS * lh - 10, { size: 11, color: C.muted, weight: 600 });
+      // LM head
+      const hy = top - 6;
+      const headLit = p > 0.6 && p < 0.75 && step < STEPS.length;
+      Book.box(ctx, sx - sw / 2, hy - 18, sw, 26, 8, headLit ? Book.alpha(C.accent, 0.25) : C.surface2, headLit ? C.accent : C.line2);
+      Book.text(ctx, "LM head → logits over 128k tokens", sx, hy - 5, { size: 11.5, weight: 600, align: "center", color: headLit ? C.accent : C.ink2 });
+      // logits panel
+      if (step < STEPS.length) {
+        const cand = STEPS[step];
+        const show = Book.clamp((p - 0.62) / 0.12, 0, 1);
+        const lx = narrow ? 16 : w * 0.66, ly = narrow ? 14 : 70, lw = narrow ? w - 32 : w * 0.31;
+        Book.text(ctx, "next-token probabilities", lx, ly, { size: 11, color: C.muted, weight: 600 });
+        cand.forEach(([s, pr], i) => {
+          const y = ly + 16 + i * (narrow ? 22 : 30);
+          const bw = (lw - 90) * pr * show;
+          Book.text(ctx, '"' + s + '"', lx, y + 8, { mono: true, size: 11.5, color: i === 0 ? C.accent : C.ink2 });
+          Book.box(ctx, lx + 82, y, Math.max(bw, 1), 16, 4, i === 0 ? C.accent : Book.alpha(C.ink, 0.2));
+          if (show > 0.9) Book.text(ctx, Math.round(pr * 100) + "%", lx + 88 + bw, y + 8, { size: 11, color: C.muted });
+        });
+        // chosen token flies back to the input row
+        if (p > 0.78) {
+          const q = Book.ease(Book.clamp((p - 0.78) / 0.2, 0, 1));
+          const fx = Book.lerp(lx + 30, x + 20, q), fy = Book.lerp(ly + 24, iy, q);
+          Book.box(ctx, fx - 22, fy - 12, 50, 24, 6, C.accent);
+          Book.text(ctx, cand[0][0].trim(), fx + 3, fy, { mono: true, size: 12, color: "#fff", align: "center", weight: 600 });
+        }
+      } else {
+        Book.text(ctx, "<end of sequence> — restarting…", narrow ? w / 2 : w * 0.8, narrow ? 60 : 120, { size: 13, color: C.muted, align: "center" });
+      }
+      Book.text(ctx, "pass #" + Math.min(step + 1, STEPS.length), w - 16, h - 12, { size: 11, color: C.muted, align: "right", mono: true });
+    },
+  });
+  const tg = document.getElementById("ar-toggle");
+  tg.onclick = () => { ar.toggle(); tg.textContent = ar.playing ? "⏸ Pause" : "▶ Play"; };
+  document.getElementById("ar-restart").onclick = () => { ar.t = 0; ar.play(); tg.textContent = "⏸ Pause"; };
+})();
+
+/* ---------------- FIG 2.2: attention arcs ---------------- */
+(function () {
+  const words = ["The", "animal", "didn't", "cross", "the", "street", "because", "it", "was", "too", "tired"];
+  let ending = "tired", query = 7, boxes = [];
+  function weights(q) {
+    const w = new Array(words.length).fill(0);
+    if (q === 7) {
+      const tgt = ending === "tired" ? 1 : 5, other = ending === "tired" ? 5 : 1;
+      w[tgt] = 0.58; w[other] = 0.12; w[0] = 0.05; w[6] = 0.08; w[7] = 0.1; w[3] = 0.04; w[4] = 0.03;
+    } else if (q === 10) {
+      const tgt = ending === "tired" ? 1 : 5;
+      w[tgt] = 0.35; w[7] = 0.25; w[9] = 0.2; w[8] = 0.1; w[10] = 0.1;
+    } else {
+      // generic head: mostly previous token + self + first token
+      for (let j = 0; j <= q; j++) w[j] = 0.02;
+      w[q] += 0.35; if (q > 0) w[q - 1] += 0.4; w[0] += 0.15;
+      const s = w.reduce((a, b) => a + b, 0); for (let j = 0; j <= q; j++) w[j] /= s;
+    }
+    return w;
+  }
+  const attn = Book.canvas(document.getElementById("attn"), {
+    height: 250, animate: true,
+    draw(ctx, w, h, t) {
+      const C = Book.colors();
+      words[10] = ending;
+      let fs = 15;
+      ctx.font = "600 " + fs + "px Inter";
+      const tw = () => words.reduce((a, s) => a + ctx.measureText(s).width + 14, 0);
+      while (tw() > w - 20 && fs > 8) { fs--; ctx.font = "600 " + fs + "px Inter"; }
+      let x = (w - tw()) / 2 + 7;
+      const y = h - 50;
+      boxes = [];
+      words.forEach((s) => { const ww = ctx.measureText(s).width; boxes.push([x, ww]); x += ww + 14; });
+      const W = weights(query);
+      const qx = boxes[query][0] + boxes[query][1] / 2;
+      // arcs
+      W.forEach((wt, j) => {
+        if (wt <= 0.001 || j > query) return;
+        const jx = boxes[j][0] + boxes[j][1] / 2;
+        const grow = Math.min(1, (t % 100) * 2.5);
+        ctx.beginPath();
+        const midY = y - 22 - Math.min(170, Math.abs(qx - jx) * 0.55 + 20);
+        ctx.moveTo(qx, y - 16);
+        ctx.quadraticCurveTo((qx + jx) / 2, midY, jx, y - 16);
+        ctx.strokeStyle = Book.alpha(C.accent, 0.15 + 0.85 * wt);
+        ctx.lineWidth = 1 + wt * 14 * grow;
+        ctx.stroke();
+        if (wt > 0.07) Book.text(ctx, Math.round(wt * 100) + "%", (qx + jx) / 2, (y - 16 + midY) / 2 + (midY - y) / 4, { size: 11, color: C.accent, align: "center", weight: 700 });
+      });
+      // words
+      words.forEach((s, i) => {
+        const [bx, bw] = boxes[i];
+        const isQ = i === query, future = i > query;
+        Book.box(ctx, bx - 5, y - 14, bw + 10, 28, 7, isQ ? C.accent : future ? "transparent" : Book.alpha(C.indigo, 0.08 + 0.6 * (W[i] || 0)), future ? C.line : null);
+        Book.text(ctx, s, bx + bw / 2, y, { size: fs, weight: 600, align: "center", color: isQ ? "#fff" : future ? C.muted : C.ink, alpha: future ? 0.5 : 1 });
+      });
+      Book.text(ctx, "query: “" + words[query] + "”  ·  greyed words are in the future (masked)", w / 2, h - 14, { size: 12, color: C.muted, align: "center" });
+    },
+    onClick(mx, my, api) { pick(mx); api.t = 0; },
+    onMove(mx, my, api) { if (window.matchMedia("(hover: hover)").matches) { const old = query; pick(mx); if (old !== query) api.t = 0; } },
+  });
+  function pick(mx) { boxes.forEach(([bx, bw], i) => { if (mx >= bx - 7 && mx <= bx + bw + 7) query = i; }); }
+  Book.seg(document.getElementById("attn-end"), (v) => { ending = v; query = 7; attn.t = 0; });
+})();
+
+/* ---------------- FIG 2.3: parameter breakdown ---------------- */
+(function () {
+  const M = {
+    q05: { name: "Qwen2.5-0.5B", V: 151936, d: 896, L: 24, H: 14, KV: 2, hd: 64, ff: 4864, tied: true },
+    m7: { name: "Mistral-7B", V: 32000, d: 4096, L: 32, H: 32, KV: 8, hd: 128, ff: 14336, tied: false },
+    l8: { name: "Llama-3.1-8B", V: 128256, d: 4096, L: 32, H: 32, KV: 8, hd: 128, ff: 14336, tied: false },
+    l70: { name: "Llama-3.1-70B", V: 128256, d: 8192, L: 80, H: 64, KV: 8, hd: 128, ff: 28672, tied: false },
+  };
+  const out = document.getElementById("pm-out"), rd = document.getElementById("pm-read");
+  function render(k) {
+    const m = M[k];
+    const emb = m.V * m.d, head = m.tied ? 0 : m.V * m.d;
+    const attn = m.L * (2 * m.d * m.H * m.hd + 2 * m.d * m.KV * m.hd);
+    const mlp = m.L * 3 * m.d * m.ff;
+    const tot = emb + head + attn + mlp;
+    const parts = [["Embeddings", emb, "var(--indigo)"], ["Attention (Q,K,V,O)", attn, "var(--teal)"], ["MLP (gate, up, down)", mlp, "var(--amber)"], ["LM head" + (m.tied ? " (tied)" : ""), head, "var(--accent)"]];
+    out.innerHTML = '<div style="display:flex;height:34px;border-radius:10px;overflow:hidden;margin-bottom:14px">' +
+      parts.map((p) => '<div title="' + p[0] + '" style="width:' + (p[1] / tot * 100) + '%;background:' + p[2] + ';transition:width .6s"></div>').join("") + "</div>" +
+      '<div class="legend">' + parts.map((p) => '<span><i style="background:' + p[2] + '"></i>' + p[0] + ": <b style=\"font-family:var(--mono)\">" + Book.fmt(p[1], 2) + "</b> (" + (p[1] / tot * 100).toFixed(0) + "%)</span>").join("") + "</div>" +
+      '<p style="margin:14px 0 0;font-size:13.5px;color:var(--muted);font-family:var(--mono)">d_model=' + m.d + " · layers=" + m.L + " · heads=" + m.H + " · kv_heads=" + m.KV + " · ffn=" + m.ff + " · vocab=" + m.V + "</p>";
+    rd.innerHTML = [["Total params", Book.fmt(tot, 2)], ["Weights in BF16", Book.bytes(tot * 2)], ["Weights in INT4", Book.bytes(tot * 0.5)], ["FLOPs / token", Book.fmt(2 * tot, 1)]]
+      .map(([a, b]) => '<div class="stat"><div class="k">' + a + '</div><div class="v">' + b + "</div></div>").join("");
+  }
+  render(Book.seg(document.getElementById("pm"), render));
+})();
+</script>
+</body>
+</html>

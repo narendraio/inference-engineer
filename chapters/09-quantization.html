@@ -1,0 +1,327 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Quantization — The Inference Engineer</title>
+<script>try{var t=localStorage.getItem('ieb-theme');if(t==='light'||t==='dark')document.documentElement.dataset.theme=t}catch(e){}</script>
+<link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=EB+Garamond:ital,wght@0,400;0,500;0,600;0,700;1,400;1,500;1,600&family=Inter:wght@400;500;600&family=IBM+Plex+Mono:wght@400;500;600&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="../assets/book.css">
+<style>
+  .bits { display: flex; gap: 2px; flex-wrap: wrap; margin: 4px 0; }
+  .bits i { width: 14px; height: 22px; border-radius: 3px; display: inline-block; }
+  .bits i.s { background: var(--rose); } .bits i.e { background: var(--indigo); } .bits i.m { background: var(--teal); } .bits i.n { background: var(--amber); }
+  .fmt-row { display: grid; grid-template-columns: 120px 1fr 130px 110px; gap: 10px; align-items: center; padding: 8px 0; border-bottom: 1px solid var(--line); font-size: 14px; }
+  .fmt-row:last-child { border-bottom: 0; }
+  .fmt-row .nm { font-weight: 650; }
+  .fmt-row .val { font-family: var(--mono); font-size: 13px; }
+  .fmt-row .err { font-family: var(--mono); font-size: 12.5px; color: var(--muted); }
+  @media (max-width: 620px) { .fmt-row { grid-template-columns: 90px 1fr; } .fmt-row .val, .fmt-row .err { grid-column: 2; } }
+  .mbar { display: grid; grid-template-columns: 70px 1fr; gap: 10px; align-items: center; margin: 8px 0; font-size: 13.5px; }
+  .mbar .tr { position: relative; height: 26px; background: var(--bg-2); border-radius: 7px; }
+  .mbar .f { position: absolute; inset: 0 auto 0 0; border-radius: 7px; transition: width .4s; display: flex; align-items: center; padding-left: 8px; color: #fff; font-size: 12px; font-weight: 650; white-space: nowrap; }
+  .mbar .mk { position: absolute; top: -4px; bottom: -4px; border-left: 1.5px dashed var(--ink-2); }
+  .mbar .mk span { position: absolute; top: -16px; left: 3px; font-size: 10.5px; color: var(--muted); white-space: nowrap; }
+</style>
+</head>
+<body data-root="../" data-chapter="9">
+<main class="main"><article class="content">
+
+<header class="chapter-hero">
+  <div class="bignum">09</div>
+  <div class="kicker">Chapter 9 · Engine Techniques</div>
+  <h1>Quantization</h1>
+  <p class="lead">If decode is limited by bytes moved, the most direct fix is to move fewer bytes. Quantization stores weights (and sometimes activations and the KV cache) in fewer bits — trading a sliver of accuracy for big wins in memory, speed and cost.</p>
+  <div class="meta"><span>⏱ 24 min read</span><span>▶ 3 interactives</span></div>
+</header>
+
+<div class="objectives">
+  <h4>By the end of this chapter you will</h4>
+  <ul>
+    <li>Understand floating-point and integer formats: FP16, BF16, FP8, INT8, INT4, FP4.</li>
+    <li>Quantize a tensor by hand: scales, rounding, granularity, outliers.</li>
+    <li>Tell weight-only from weight-and-activation quantization, and know GPTQ, AWQ, SmoothQuant and FP8.</li>
+    <li>Decide what precision to serve a model in — and how to verify quality.</li>
+  </ul>
+</div>
+
+<h2><span class="sec">9.1</span>Three wins from fewer bits</h2>
+<ol>
+  <li><b>Capacity.</b> A 70B model is 140 GB in BF16, 70 GB in FP8, ~35–40 GB in 4-bit. Fewer GPUs, or more room for KV cache (= bigger batches).</li>
+  <li><b>Bandwidth.</b> Decode reads every weight each step. Half the bytes ≈ up to twice the decode speed in the memory-bound regime.</li>
+  <li><b>Compute.</b> If activations are also low-precision (e.g. FP8 × FP8), tensor cores run ~2× faster than BF16 — this helps compute-bound prefill and large batches.</li>
+</ol>
+
+<h2><span class="sec">9.2</span>Number formats</h2>
+<p>A floating-point number has a <span style="color:var(--rose);font-weight:650">sign</span> bit, <span style="color:var(--indigo);font-weight:650">exponent</span> bits (range — how big or small) and <span style="color:var(--teal);font-weight:650">mantissa</span> bits (precision — how many distinct values between powers of two). An integer format has evenly spaced values and needs a separate <b>scale</b> to map them to real numbers. Type a number to see what each format can actually store:</p>
+
+<div class="figure">
+  <div class="fig-head"><span class="label">FIG 9.1</span><span class="title">What each format stores for your number</span><span class="badge">interactive</span></div>
+  <div class="controls" style="border-top:0;border-bottom:1px solid var(--line)">
+    <div style="display:flex;align-items:center;gap:10px;flex:1;min-width:220px"><span style="font-size:14px;white-space:nowrap">Value</span><input type="number" id="nf-in" value="3.14159265" step="any"></div>
+    <div class="seg" id="nf-pre"><button data-v="3.14159265">π</button><button data-v="0.001234">0.001234</button><button data-v="300">300</button><button data-v="70000">70000</button></div>
+  </div>
+  <div class="stage" style="padding:8px 18px 14px" id="nf-out"></div>
+  <div class="caption"><b>Notice the trade-offs.</b> FP16 has more precision but overflows above 65,504; BF16 has FP32's range but only ~3 significant digits. FP8 E4M3 (used for weights/activations) maxes out at 448; E5M2 has more range, less precision. 4-bit formats can only represent a handful of values — which is why they always come with per-block scales. INT formats here use a per-tensor scale for a range of ±8.</div>
+</div>
+
+<h2><span class="sec">9.3</span>How quantization works</h2>
+<p>The most common scheme is <b>symmetric absmax quantization</b>. For a group of weights:</p>
+<div class="formula">scale = max(|w|) ÷ (2<sup>b−1</sup> − 1) &nbsp;&nbsp; q = round(w ÷ scale) &nbsp;&nbsp; ŵ = q × <span class="v">scale</span><small>For INT8, b = 8 → integers in [−127, 127]. Store q (8 bits each) plus one scale per group. Dequantize on the fly inside the matmul kernel.</small></div>
+<p>The catch is <b>outliers</b>. If one weight in a group is huge, the scale must stretch to cover it, and all the normal-sized weights get squeezed into just a few levels. The fix is finer <b>granularity</b>: one scale per channel, or per small group (e.g. 128 weights) — the outlier then only ruins its own group. Try it:</p>
+
+<div class="figure wide">
+  <div class="fig-head"><span class="label">FIG 9.2</span><span class="title">Quantizing 64 weights</span><span class="badge">interactive</span></div>
+  <div class="controls" style="border-top:0;border-bottom:1px solid var(--line)">
+    <div class="slider" style="max-width:260px"><div class="row"><span>Bits</span><b id="q-b-v"></b></div><input type="range" id="q-b" min="2" max="8" step="1" value="4"></div>
+    <div class="seg" id="q-g"><button data-v="64" class="on">Per-tensor scale</button><button data-v="16">Per-group (16)</button></div>
+    <div class="seg" id="q-o"><button data-v="0" class="on">No outlier</button><button data-v="1">Add an outlier</button></div>
+  </div>
+  <div class="stage"><canvas id="qz"></canvas></div>
+  <div class="readout" id="q-read"></div>
+  <div class="caption"><b>Hollow dots</b> are original weights, <b>filled dots</b> their quantized values, vertical ticks the representable levels. Turn on the outlier at 4 bits with a per-tensor scale: almost every normal weight collapses onto zero. Switch to per-group scales and only the outlier's group suffers. This is why 4-bit methods use group sizes like 32–128.</div>
+</div>
+
+<pre data-title="python · absmax quantization with groups"><code class="py">
+import numpy as np
+
+def quantize(w, bits=4, group=128):
+    qmax = 2 ** (bits - 1) - 1                       # 7 for INT4, 127 for INT8
+    w = w.reshape(-1, group)                         # one scale per group of weights
+    scale = np.abs(w).max(axis=1, keepdims=True) / qmax
+    q = np.clip(np.round(w / scale), -qmax, qmax).astype(np.int8)
+    return q, scale.astype(np.float16)
+
+def dequantize(q, scale):
+    return q.astype(np.float32) * scale
+
+w = np.random.randn(4096 * 128).astype(np.float32) * 0.02
+q, s = quantize(w, bits=4, group=128)
+err = np.abs(dequantize(q, s).ravel() - w).mean()
+print(f"mean abs error: {err:.6f}  (weights ~{np.abs(w).mean():.4f})")
+# storage: 4 bits/weight + 16 bits per 128 weights  ≈ 4.125 bits/weight
+</code></pre>
+
+<h2><span class="sec">9.4</span>What to quantize, and how</h2>
+<div class="table-wrap"><table>
+  <tr><th>Scheme</th><th>Notation</th><th>Helps</th><th>Common methods</th></tr>
+  <tr><td><b>Weight-only</b></td><td class="num">W8A16, W4A16</td><td>Memory + memory-bound decode. Weights are dequantized to BF16 inside the kernel.</td><td><b>GPTQ</b> (error-compensating rounding using calibration data), <b>AWQ</b> (protects the ~1% of "salient" channels by rescaling)</td></tr>
+  <tr><td><b>Weights + activations</b></td><td class="num">W8A8 (INT8/FP8)</td><td>Also compute: low-precision tensor-core math for prefill and big batches.</td><td><b>FP8</b> (often near-lossless), <b>SmoothQuant</b> (moves activation outliers into weights for INT8)</td></tr>
+  <tr><td><b>4-bit floats</b></td><td class="num">NVFP4, MXFP4</td><td>Blackwell-era: FP4 tensor cores with tiny per-block scales.</td><td>Micro-scaling: a shared scale per 16–32 values</td></tr>
+  <tr><td><b>KV cache</b></td><td class="num">FP8 KV</td><td>2× more context/batch; less KV read traffic.</td><td>Per-tensor or per-head scales</td></tr>
+</table></div>
+
+<div class="callout insight">
+  <div class="tag">★ Key idea · match the method to the bottleneck</div>
+  <p>Weight-only INT4 shines for <b>small-batch, latency-sensitive</b> serving: decode is memory-bound, so fewer weight bytes = faster tokens. But at <b>large batch sizes</b> the GPU becomes compute-bound, and dequantizing INT4 weights adds work without enabling faster math — W8A8 FP8 often wins there. Always benchmark at your real batch size.</p>
+</div>
+
+<h2><span class="sec">9.5</span>Does the model get dumber?</h2>
+<p>Rules of thumb from practice (they vary by model and task — always verify):</p>
+<ul>
+  <li><b>FP8 (W8A8)</b>: typically within noise of BF16 on most benchmarks. The default first step on Hopper/Blackwell.</li>
+  <li><b>INT8 weight-only</b>: near-lossless.</li>
+  <li><b>4-bit (GPTQ/AWQ, group 128)</b>: small but measurable drops; larger models tolerate it better than small ones.</li>
+  <li><b>Below 4 bits</b>: noticeable degradation unless using specialized methods.</li>
+</ul>
+<div class="callout warn">
+  <div class="tag">▲ Watch out</div>
+  <p>Perplexity alone can hide damage. Long-context reasoning, math, code and non-English languages often degrade first. Evaluate the quantized model on <em>your</em> task suite — and compare outputs side by side on real traffic before switching.</p>
+</div>
+
+<h2><span class="sec">9.6</span>The memory math</h2>
+<div class="figure">
+  <div class="fig-head"><span class="label">FIG 9.3</span><span class="title">Weights only — does it fit?</span><span class="badge">interactive</span></div>
+  <div class="controls" style="border-top:0;border-bottom:1px solid var(--line)">
+    <div class="slider"><div class="row"><span>Model size (parameters)</span><b id="mm-p-v"></b></div><input type="range" id="mm-p" min="0" max="100" step="1" value="65"></div>
+  </div>
+  <div class="stage" style="padding:26px 18px 14px" id="mm-out"></div>
+  <div class="caption"><b>Dashed lines</b> are common GPU memory sizes. Remember to leave room for the KV cache — weights filling 95% of a GPU means almost no concurrent users.</div>
+</div>
+
+<div class="callout example">
+  <div class="tag">● Real world</div>
+  <p>Serving Llama-3-70B: in BF16 it needs at least two 80 GB GPUs (plus KV space, realistically 4). In FP8 it fits one H100 with ~10 GB for KV — fine for a dev box, tight for production — or one H200 with ~70 GB for KV, which is a great production setup. In 4-bit AWQ it fits on a 48 GB L40S. Same model, three very different bills.</p>
+</div>
+
+<pre data-title="python · serving quantized models with vLLM"><code class="py">
+from vllm import LLM
+
+# 1) Load a pre-quantized checkpoint (AWQ / GPTQ / FP8 are detected from its config)
+llm = LLM(model="hugging-quants/Meta-Llama-3.1-70B-Instruct-AWQ-INT4")
+
+# 2) Or quantize weights to FP8 on the fly at load time (Hopper/Ada/Blackwell GPUs)
+llm = LLM(model="meta-llama/Llama-3.1-8B-Instruct", quantization="fp8")
+
+# 3) Quantize the KV cache too
+llm = LLM(model="meta-llama/Llama-3.1-8B-Instruct", kv_cache_dtype="fp8")
+</code></pre>
+
+<pre data-title="python · making your own FP8 checkpoint with llm-compressor"><code class="py">
+from transformers import AutoModelForCausalLM, AutoTokenizer
+from llmcompressor import oneshot
+from llmcompressor.modifiers.quantization import QuantizationModifier
+
+mid = "meta-llama/Llama-3.1-8B-Instruct"
+model = AutoModelForCausalLM.from_pretrained(mid, torch_dtype="auto")
+tok = AutoTokenizer.from_pretrained(mid)
+
+recipe = QuantizationModifier(targets="Linear", scheme="FP8_DYNAMIC", ignore=["lm_head"])
+oneshot(model=model, recipe=recipe)              # FP8 weights, dynamic per-token activation scales
+
+model.save_pretrained("Llama-3.1-8B-Instruct-FP8")
+tok.save_pretrained("Llama-3.1-8B-Instruct-FP8")
+</code></pre>
+
+<div class="takeaways">
+  <h3>Key takeaways</h3>
+  <ul>
+    <li>Fewer bits → more capacity, faster memory-bound decode, and (with low-precision activations) faster compute.</li>
+    <li>Quantization = scale + round. Outliers stretch the scale; per-channel/per-group scales contain the damage.</li>
+    <li>Weight-only (GPTQ, AWQ) for small-batch latency; W8A8/FP8 for throughput at scale; FP8 KV for more context.</li>
+    <li>FP8 is near-lossless for most models; 4-bit is usually acceptable; always evaluate on your own tasks.</li>
+  </ul>
+</div>
+
+<div class="quiz-block">
+  <h3>Check yourself</h3>
+  <div class="quiz" data-answer="1">
+    <div class="q">1. Why does a single large outlier hurt per-tensor INT4 quantization so badly?</div>
+    <div class="opts"><button>INT4 can't store negative numbers</button><button>The scale grows to fit it, so normal weights round to just a few levels (often zero)</button><button>It overflows the GPU's registers</button><button>Outliers are always removed</button></div>
+    <div class="explain">With only 15 levels and a scale stretched by the outlier, most weights collapse together. Group-wise scales isolate the outlier.</div>
+  </div>
+  <div class="quiz" data-answer="3">
+    <div class="q">2. You serve at batch size 1 for a latency-critical app on an A100 (no FP8 support). Which is the most natural choice?</div>
+    <div class="opts"><button>FP8 W8A8</button><button>FP32</button><button>Leave it BF16 — quantization never helps decode</button><button>Weight-only INT4 (AWQ/GPTQ)</button></div>
+    <div class="explain">Batch 1 decode is memory-bound; weight-only 4-bit cuts bytes ~4× vs BF16, and works without FP8 tensor cores.</div>
+  </div>
+  <div class="quiz" data-answer="0">
+    <div class="q">3. Approximately how much memory do the weights of a 34B model need in FP8?</div>
+    <div class="opts"><button>≈ 34 GB</button><button>≈ 68 GB</button><button>≈ 17 GB</button><button>≈ 8.5 GB</button></div>
+    <div class="explain">1 byte per parameter → 34 GB.</div>
+  </div>
+</div>
+
+<nav id="chapter-nav"></nav>
+</article></main>
+<script src="../assets/book.js"></script>
+<script>
+/* ---------------- FIG 9.1: number formats ---------------- */
+(function () {
+  const F = [
+    { n: "FP32", s: 1, e: 8, m: 23, bias: 127, max: 3.4028235e38 },
+    { n: "BF16", s: 1, e: 8, m: 7, bias: 127, max: 3.3895e38 },
+    { n: "FP16", s: 1, e: 5, m: 10, bias: 15, max: 65504 },
+    { n: "FP8 E4M3", s: 1, e: 4, m: 3, bias: 7, max: 448 },
+    { n: "FP8 E5M2", s: 1, e: 5, m: 2, bias: 15, max: 57344 },
+    { n: "INT8 (±8)", int: 8, range: 8 },
+    { n: "INT4 (±8)", int: 4, range: 8 },
+    { n: "FP4 E2M1", s: 1, e: 2, m: 1, bias: 1, max: 6 },
+  ];
+  function roundF(x, f) {
+    if (f.int) { const qmax = Math.pow(2, f.int - 1) - 1, sc = f.range / qmax; return Math.max(-qmax, Math.min(qmax, Math.round(x / sc))) * sc; }
+    if (x === 0) return 0;
+    const a = Math.abs(x), sgn = Math.sign(x);
+    if (a >= f.max) return sgn * f.max; // saturate (no inf) for display
+    const emin = 1 - f.bias;
+    let e = Math.floor(Math.log2(a));
+    if (e < emin) e = emin;
+    const step = Math.pow(2, e - f.m);
+    let q = Math.round(a / step) * step;
+    return sgn * Math.min(q, f.max);
+  }
+  const out = document.getElementById("nf-out"), inp = document.getElementById("nf-in");
+  function bitsHtml(f) {
+    if (f.int) return '<div class="bits">' + '<i class="n"></i>'.repeat(f.int) + "</div>";
+    return '<div class="bits"><i class="s"></i>' + '<i class="e"></i>'.repeat(f.e) + '<i class="m"></i>'.repeat(Math.min(f.m, 23)) + "</div>";
+  }
+  function render() {
+    const x = parseFloat(inp.value);
+    if (!isFinite(x)) return;
+    out.innerHTML = F.map((f) => {
+      const q = roundF(x, f), rel = x !== 0 ? Math.abs(q - x) / Math.abs(x) : 0;
+      const sat = !f.int && Math.abs(x) > f.max;
+      const qs = Math.abs(q) >= 1e5 || (Math.abs(q) < 1e-3 && q !== 0) ? q.toExponential(4) : (+q.toPrecision(8)).toString();
+      return '<div class="fmt-row"><span class="nm">' + f.n + '</span><span style="overflow:hidden">' + bitsHtml(f) + '</span><span class="val">' + qs + '</span><span class="err" style="color:' + (sat || rel > 0.1 ? "var(--red)" : rel > 0.01 ? "var(--amber)" : "var(--green)") + '">' + (sat ? "overflow → max" : "err " + (rel * 100).toFixed(rel < 0.001 ? 4 : 2) + "%") + "</span></div>";
+    }).join("") + '<div class="legend" style="margin-top:10px"><span><i style="background:var(--rose)"></i>sign</span><span><i style="background:var(--indigo)"></i>exponent</span><span><i style="background:var(--teal)"></i>mantissa</span><span><i style="background:var(--amber)"></i>integer bits</span></div>';
+  }
+  inp.addEventListener("input", render);
+  Book.seg(document.getElementById("nf-pre"), (v) => { inp.value = v; render(); });
+  document.querySelectorAll("#nf-pre button").forEach((b) => b.classList.remove("on"));
+  inp.value = "3.14159265";
+  render();
+})();
+
+/* ---------------- FIG 9.2: quantization visualizer ---------------- */
+(function () {
+  const r = Book.rng(5);
+  const gauss = () => { let u = 0, v = 0; while (u === 0) u = r(); v = r(); return Math.sqrt(-2 * Math.log(u)) * Math.cos(2 * Math.PI * v); };
+  const base = Array.from({ length: 64 }, () => gauss() * 0.5);
+  let bits = 4, group = 64, outlier = false;
+  const rd = document.getElementById("q-read");
+  const qz = Book.canvas(document.getElementById("qz"), {
+    height: (w) => (group === 64 ? 190 : 330),
+    animate: false,
+    draw(ctx, w, h) {
+      const C = Book.colors();
+      const W = base.slice(); if (outlier) W[37] = 4.2;
+      const qmax = Math.pow(2, bits - 1) - 1;
+      const gmax = Math.max(...W.map(Math.abs)) * 1.05;
+      const L = 30, R = w - 20, X = (v) => L + (R - L) * (v + gmax) / (2 * gmax);
+      const ng = 64 / group, rowH = (h - 40) / ng;
+      let se = 0, zeroed = 0;
+      for (let g = 0; g < ng; g++) {
+        const ws = W.slice(g * group, (g + 1) * group);
+        const scale = Math.max(...ws.map(Math.abs)) / qmax;
+        const y = 22 + g * rowH + rowH / 2;
+        Book.line(ctx, L, y, R, y, C.line2, 1);
+        for (let q = -qmax; q <= qmax; q++) { const x = X(q * scale); if (x >= L && x <= R) Book.line(ctx, x, y - 16, x, y + 16, Book.alpha(C.indigo, 0.35), 1); }
+        if (ng > 1) Book.text(ctx, "g" + (g + 1), 6, y, { size: 10.5, color: C.muted });
+        ws.forEach((v, i) => {
+          const qv = Math.max(-qmax, Math.min(qmax, Math.round(v / scale))) * scale;
+          se += (qv - v) * (qv - v);
+          if (qv === 0 && Math.abs(v) > 1e-9) zeroed++;
+          const jitter = ((i * 7) % 5) - 2;
+          const isOut = outlier && g * group + i === 37;
+          Book.line(ctx, X(v), y - 9 + jitter, X(qv), y + 9, Book.alpha(C.accent, 0.35), 1);
+          ctx.beginPath(); ctx.arc(X(v), y - 9 + jitter, isOut ? 5 : 3.2, 0, 7); ctx.strokeStyle = isOut ? C.red : C.ink2; ctx.lineWidth = 1.3; ctx.stroke();
+          ctx.beginPath(); ctx.arc(X(qv), y + 9, 3.2, 0, 7); ctx.fillStyle = C.accent; ctx.fill();
+        });
+      }
+      Book.text(ctx, "−" + gmax.toFixed(1), L, h - 8, { size: 10.5, color: C.muted, align: "center" });
+      Book.text(ctx, "0", X(0), h - 8, { size: 10.5, color: C.muted, align: "center" });
+      Book.text(ctx, "+" + gmax.toFixed(1), R, h - 8, { size: 10.5, color: C.muted, align: "center" });
+      const normals = outlier ? 63 : 64;
+      const mse = se / 64, sig = base.reduce((a, v) => a + v * v, 0) / 64;
+      const bitsPer = bits + 16 / group;
+      rd.innerHTML = [["Levels", (2 * qmax + 1)], ["Mean sq. error", mse.toExponential(2)], ["Signal-to-noise", (10 * Math.log10(sig / mse)).toFixed(1) + " <small>dB</small>"], ["Weights → 0", zeroed + " / " + normals], ["Storage", bitsPer.toFixed(2) + " <small>bits/wt</small>"]]
+        .map(([k, v]) => '<div class="stat"><div class="k">' + k + '</div><div class="v">' + v + "</div></div>").join("");
+    },
+  });
+  Book.slider("q-b", "q-b-v", (v) => v + "-bit", (v) => { bits = v; qz.redraw(); });
+  Book.seg(document.getElementById("q-g"), (v) => { group = +v; qz.resize(); });
+  Book.seg(document.getElementById("q-o"), (v) => { outlier = v === "1"; qz.redraw(); });
+})();
+
+/* ---------------- FIG 9.3: memory math ---------------- */
+(function () {
+  const out = document.getElementById("mm-out");
+  const MAXGB = 800, marks = [[24, "24 GB"], [48, "48"], [80, "80"], [141, "141"], [192, "192"], [320, "4×80"], [640, "8×80"]];
+  function render(v) {
+    const P = Math.round(Math.pow(10, Math.log10(1) + v / 100 * Math.log10(700)) * 10) / 10; // 1B..700B log
+    document.getElementById("mm-p-v").textContent = P + "B";
+    const rows = [["BF16", 2, "var(--indigo)"], ["FP8", 1, "var(--teal)"], ["INT4", 0.53, "var(--accent)"], ["FP4", 0.53, "var(--amber)"]];
+    const pct = (gb) => Math.min(100, gb / MAXGB * 100);
+    out.innerHTML = rows.map(([n, b, c]) => {
+      const gb = P * b;
+      return '<div class="mbar"><span style="font-weight:650">' + n + '</span><div class="tr"><div class="f" style="width:' + pct(gb) + "%;background:" + c + '">' + (gb >= 1 ? gb.toFixed(0) : gb.toFixed(1)) + " GB</div>" +
+        marks.map(([m, l], i) => '<div class="mk" style="left:' + pct(m) + '%">' + (n === "BF16" && (i % 2 === 0 || m > 300) ? "<span>" + l + "</span>" : "") + "</div>").join("") + "</div></div>";
+    }).join("") + '<p style="font-size:12.5px;color:var(--muted);margin:10px 0 0">4-bit sizes include ~6% overhead for group scales. Axis spans 0–800 GB.</p>';
+  }
+  document.getElementById("mm-p").addEventListener("input", (e) => render(+e.target.value));
+  render(65);
+})();
+</script>
+</body>
+</html>

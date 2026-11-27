@@ -1,0 +1,330 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Tokens, Logits & Sampling — The Inference Engineer</title>
+<script>try{var t=localStorage.getItem('ieb-theme');if(t==='light'||t==='dark')document.documentElement.dataset.theme=t}catch(e){}</script>
+<link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=EB+Garamond:ital,wght@0,400;0,500;0,600;0,700;1,400;1,500;1,600&family=Inter:wght@400;500;600&family=IBM+Plex+Mono:wght@400;500;600&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="../assets/book.css">
+<style>
+  .pbar { display: grid; grid-template-columns: 96px 1fr 58px; align-items: center; gap: 10px; margin: 5px 0; font-size: 14px; }
+  .pbar .tk { font-family: var(--mono); font-size: 13px; text-align: right; }
+  .pbar .track { height: 18px; background: var(--bg-2); border-radius: 6px; position: relative; overflow: hidden; }
+  .pbar .fill { position: absolute; inset: 0 auto 0 0; background: var(--accent); border-radius: 6px; transition: width .35s cubic-bezier(.2,.8,.2,1); }
+  .pbar .hist { position: absolute; top: 3px; bottom: 3px; left: 0; background: var(--teal); opacity: .9; border-radius: 4px; transition: width .35s; }
+  .pbar .pct { font-family: var(--mono); font-size: 12.5px; color: var(--ink-2); }
+  .pbar.cut .tk { text-decoration: line-through; color: var(--muted); }
+  .pbar.cut .fill { background: var(--line-2); }
+  .gen-out { font-family: var(--mono); font-size: 14px; background: var(--code-bg); border-radius: 10px; padding: 10px 14px; min-height: 44px; margin-top: 12px; line-height: 1.7; }
+  .gen-out span { padding: 1px 4px; border-radius: 4px; background: color-mix(in srgb, var(--accent) 18%, transparent); margin-right: 3px; }
+  .cd-row { display: flex; flex-wrap: wrap; gap: 6px; margin: 10px 0; }
+  .cd-row span { font-family: var(--mono); font-size: 13px; padding: 4px 8px; border-radius: 6px; border: 1px solid var(--line-2); transition: all .3s; }
+  .cd-row span.ok { border-color: var(--green); color: var(--green); }
+  .cd-row span.no { text-decoration: line-through; opacity: .45; }
+  .cd-row span.pick { background: var(--green); color: #fff; border-color: var(--green); }
+</style>
+</head>
+<body data-root="../" data-chapter="3">
+<main class="main"><article class="content">
+
+<header class="chapter-hero">
+  <div class="bignum">03</div>
+  <div class="kicker">Chapter 3 · Foundations</div>
+  <h1>Tokens, Logits &amp; Sampling</h1>
+  <p class="lead">Models don't see words and don't output words. They see integers and output a score for every possible next integer. This chapter covers both ends of that pipe — and the knobs that turn scores into text.</p>
+  <div class="meta"><span>⏱ 18 min read</span><span>▶ 3 interactives</span></div>
+</header>
+
+<div class="objectives">
+  <h4>By the end of this chapter you will</h4>
+  <ul>
+    <li>Understand what tokenizers do and why tokens — not words — are the unit of cost and latency.</li>
+    <li>Convert logits to probabilities and reason about <b>temperature</b>, <b>top-k</b>, <b>top-p</b> and <b>min-p</b>.</li>
+    <li>Know how <b>constrained decoding</b> forces valid JSON.</li>
+    <li>Know why "temperature 0" is not always perfectly deterministic in a server.</li>
+  </ul>
+</div>
+
+<h2><span class="sec">3.1</span>Tokens: the unit of everything</h2>
+<p>A <b>tokenizer</b> splits text into pieces from a fixed vocabulary and maps each piece to an integer ID. Most modern LLMs use <b>Byte-Pair Encoding (BPE)</b>: start with individual bytes, then repeatedly merge the most frequent adjacent pair into a new token. After tens of thousands of merges, common words become single tokens ("the", " cat"), while rare words are split into pieces ("tokenization" → "token" + "ization").</p>
+<p>Why should an inference engineer care? Because <b>tokens are the unit of work</b>:</p>
+<ul>
+  <li>Prefill cost scales with <b>input tokens</b>; decode cost scales with <b>output tokens</b>.</li>
+  <li>APIs bill per token, and context windows are measured in tokens.</li>
+  <li>The same sentence in different languages can cost 1.5–3× more tokens — and therefore more latency and money.</li>
+</ul>
+
+<div class="figure">
+  <div class="fig-head"><span class="label">FIG 3.1</span><span class="title">A toy tokenizer</span><span class="badge">interactive</span></div>
+  <div class="stage" style="padding:16px 18px">
+    <textarea id="tk-in">Inference engineering makes LLMs faster and cheaper. In 2026, serving 1,000,000 tokens costs under $1!</textarea>
+    <div class="tokens" id="tk-out" style="margin-top:14px"></div>
+  </div>
+  <div class="readout" id="tk-read"></div>
+  <div class="caption"><b>This is a simplified BPE-like splitter</b>, not a real model's vocabulary — but it reproduces the real-world pattern: common words are one token (with their leading space), rare/long words split into pieces, numbers split into short digit groups. Rule of thumb for English: <b>~4 characters ≈ 1 token ≈ ¾ of a word.</b></div>
+</div>
+
+<div class="callout example">
+  <div class="tag">● Real world</div>
+  <p>Tokenizers run on the CPU. At a few requests per second, nobody notices. At thousands of requests per second with 10k-token prompts, tokenization can become a real bottleneck — serving engines run it in separate processes or threads, and fast tokenizer implementations (written in Rust) are standard for exactly this reason.</p>
+</div>
+
+<h2><span class="sec">3.2</span>From logits to probabilities</h2>
+<p>For each position, the model's LM head outputs a vector of <b>logits</b>: one raw, unbounded score per vocabulary entry. To turn them into probabilities we use <b>softmax</b>, divided by a <b>temperature</b> <i>T</i>:</p>
+<div class="formula">p<sub>i</sub> = exp(z<sub>i</sub> / <span class="v">T</span>) / Σ<sub>j</sub> exp(z<sub>j</sub> / <span class="v">T</span>)<small>Low T sharpens the distribution toward the top choice; high T flattens it toward uniform. T → 0 is greedy (always the top token).</small></div>
+
+<h2><span class="sec">3.3</span>Sampling strategies</h2>
+<div class="table-wrap"><table>
+  <tr><th>Method</th><th>What it does</th><th>Typical use</th></tr>
+  <tr><td><b>Greedy</b></td><td>Always pick the highest-probability token.</td><td>Extraction, classification, tests.</td></tr>
+  <tr><td><b>Temperature</b></td><td>Rescale logits before softmax.</td><td>0–0.3 for code/facts, 0.7–1.0 for chat/creative.</td></tr>
+  <tr><td><b>Top-k</b></td><td>Keep only the k most likely tokens, renormalize.</td><td>Cut off the long tail of nonsense.</td></tr>
+  <tr><td><b>Top-p (nucleus)</b></td><td>Keep the smallest set of tokens whose probabilities sum to ≥ p.</td><td>Adaptive cutoff: tight when confident, wide when unsure.</td></tr>
+  <tr><td><b>Min-p</b></td><td>Drop tokens whose probability is below <i>min_p × p<sub>max</sub></i>.</td><td>Stays sane at high temperatures.</td></tr>
+  <tr><td><b>Penalties</b></td><td>Lower logits of tokens already generated (repetition / presence / frequency).</td><td>Avoid loops and repetition.</td></tr>
+</table></div>
+<p>Play with them. The blue bars are the final probabilities after all filters; struck-through tokens have been removed. Click "Sample ×500" to see what actually comes out (teal bars).</p>
+
+<div class="figure wide">
+  <div class="fig-head"><span class="label">FIG 3.2</span><span class="title">Sampling playground — “My favourite food is …”</span><span class="badge">interactive</span></div>
+  <div class="controls" style="border-top:0;border-bottom:1px solid var(--line)">
+    <div class="slider"><div class="row"><span>Temperature</span><b id="s-t-v"></b></div><input type="range" id="s-t" min="0" max="2" step="0.05" value="1"></div>
+    <div class="slider"><div class="row"><span>Top-k</span><b id="s-k-v"></b></div><input type="range" id="s-k" min="1" max="10" step="1" value="10"></div>
+    <div class="slider"><div class="row"><span>Top-p</span><b id="s-p-v"></b></div><input type="range" id="s-p" min="0.05" max="1" step="0.05" value="1"></div>
+    <div class="slider"><div class="row"><span>Min-p</span><b id="s-m-v"></b></div><input type="range" id="s-m" min="0" max="0.5" step="0.01" value="0"></div>
+  </div>
+  <div class="stage" style="padding:16px 18px" id="s-bars"></div>
+  <div class="controls">
+    <button class="btn primary" id="s-one">Sample ×1</button>
+    <button class="btn" id="s-many">Sample ×500</button>
+    <button class="btn" id="s-reset">Reset</button>
+    <div class="seg" id="s-preset"><button data-v="greedy">Greedy</button><button data-v="code">Code (T=0.2)</button><button data-v="chat" class="on">Chat (T=0.8, p=0.95)</button><button data-v="wild">Wild (T=1.8)</button></div>
+  </div>
+  <div class="stage" style="padding:4px 18px 16px"><div class="gen-out" id="s-gen"><i style="color:var(--muted)">samples appear here…</i></div></div>
+  <div class="readout" id="s-read"></div>
+</div>
+
+<div class="callout insight">
+  <div class="tag">★ Key idea</div>
+  <p>Sampling is cheap compared with the forward pass, but not free: a 128k-entry vocabulary means sorting or partially sorting 128k numbers <em>per sequence per step</em>. At batch 256 that's 33 million logits per step. Serving engines implement sampling as fused GPU kernels for this reason — and avoid sorting entirely when top-k/top-p are disabled.</p>
+</div>
+
+<pre data-title="python · a complete sampler"><code class="py">
+import numpy as np
+
+def sample(logits, temperature=1.0, top_k=0, top_p=1.0, min_p=0.0, rng=np.random):
+    if temperature == 0:                         # greedy
+        return int(np.argmax(logits))
+    z = logits / temperature
+    probs = np.exp(z - z.max()); probs /= probs.sum()
+
+    order = np.argsort(-probs)                   # most likely first
+    keep = np.ones_like(probs, dtype=bool)
+    if top_k > 0:
+        keep[order[top_k:]] = False
+    if top_p < 1.0:
+        cum = np.cumsum(probs[order])
+        cutoff = np.searchsorted(cum, top_p) + 1  # smallest set with mass >= top_p
+        keep[order[cutoff:]] = False
+    if min_p > 0:
+        keep &= probs >= min_p * probs.max()
+
+    probs = np.where(keep, probs, 0.0)
+    probs /= probs.sum()
+    return int(rng.choice(len(probs), p=probs))
+</code></pre>
+
+<h2><span class="sec">3.4</span>"Temperature 0" and determinism</h2>
+<p>People are often surprised that a server at <code>temperature=0</code> can occasionally return slightly different answers for the same prompt. The model is deterministic in math, but not always in floating point:</p>
+<ul>
+  <li>Floating-point addition isn't associative: <code>(a + b) + c ≠ a + (b + c)</code> in the last bits.</li>
+  <li>A GPU kernel may split a sum differently depending on the <b>batch size</b> — which depends on how many <em>other</em> users happen to be in the batch.</li>
+  <li>If two top tokens have nearly equal logits, a tiny numerical difference flips the argmax, and the rest of the text diverges.</li>
+</ul>
+<p>Engines can offer "batch-invariant" kernels for strict reproducibility, at some cost in speed. For most products, near-determinism is fine; for evaluation and testing, know that this exists.</p>
+
+<h2><span class="sec">3.5</span>Constrained decoding: guaranteed-valid output</h2>
+<p>When an app needs JSON matching a schema, we don't have to hope the model behaves. At each step, the engine computes which tokens are <b>legal</b> according to a grammar (built from a JSON schema or regex) and sets the logits of all other tokens to −∞ before sampling. The model can only produce valid output.</p>
+
+<div class="figure">
+  <div class="fig-head"><span class="label">FIG 3.3</span><span class="title">Grammar-masked decoding for {"sentiment": "positive" | "negative" | "neutral"}</span><span class="badge">step through</span></div>
+  <div class="stage" style="padding:16px 18px">
+    <div style="font-size:13px;color:var(--muted)">Output so far</div>
+    <div class="gen-out" id="cd-out" style="margin-top:6px"></div>
+    <div style="font-size:13px;color:var(--muted);margin-top:14px">Model's top candidates this step → after the grammar mask</div>
+    <div class="cd-row" id="cd-cands"></div>
+    <div id="cd-note" style="font-size:14.5px;color:var(--ink-2)"></div>
+  </div>
+  <div class="controls"><button class="btn primary" id="cd-next">Next token →</button><button class="btn" id="cd-reset">Reset</button></div>
+</div>
+
+<p>Libraries like <b>XGrammar</b>, <b>Outlines</b> and <b>llguidance</b> precompile the grammar so the mask is computed in microseconds, and engines like vLLM and SGLang expose it as "structured outputs" or "guided decoding". The cost is a little CPU work per step; the benefit is zero parsing failures.</p>
+
+<h2><span class="sec">3.6</span>Stopping and streaming</h2>
+<p>Generation ends when the model emits an end-of-sequence token, a user-specified stop string appears, or <code>max_tokens</code> is reached. <b>Always set max_tokens in production</b>: a runaway generation of 30,000 tokens holds a slot (and KV memory) for minutes.</p>
+<p>Streaming has a subtle wrinkle: tokens are not characters. An emoji or a Chinese character may be split across two or three byte-level tokens, so decoding token-by-token can produce broken bytes. Serving engines use <b>incremental detokenization</b>: they hold back output until the bytes form valid text, and check stop strings across token boundaries.</p>
+
+<div class="takeaways">
+  <h3>Key takeaways</h3>
+  <ul>
+    <li>Tokens are the unit of compute, memory, latency and billing. English ≈ 4 characters per token.</li>
+    <li>Logits → (÷ temperature) → softmax → filters (top-k, top-p, min-p) → sample.</li>
+    <li>Low temperature for precise tasks, higher for creative ones; top-p/min-p keep the tail in check.</li>
+    <li>Constrained decoding masks illegal tokens, guaranteeing schema-valid output.</li>
+    <li>Batching can introduce tiny numeric differences; "T=0" is near-deterministic, not guaranteed.</li>
+  </ul>
+</div>
+
+<div class="quiz-block">
+  <h3>Check yourself</h3>
+  <div class="quiz" data-answer="3">
+    <div class="q">1. You set temperature to 0.1. What happens to the distribution?</div>
+    <div class="opts"><button>It becomes uniform</button><button>Nothing — temperature only affects speed</button><button>Low-probability tokens get boosted</button><button>It concentrates sharply on the most likely tokens</button></div>
+    <div class="explain">Dividing logits by a small T magnifies their differences, so softmax puts almost all mass on the top token.</div>
+  </div>
+  <div class="quiz" data-answer="1">
+    <div class="q">2. With top-p = 0.9, the model is very confident (top token has p = 0.95). How many tokens are kept?</div>
+    <div class="opts"><button>All of them</button><button>Just one</button><button>Exactly 10</button><button>90% of the vocabulary</button></div>
+    <div class="explain">The smallest set whose mass ≥ 0.9 is the single top token. Top-p adapts to the model's confidence.</div>
+  </div>
+  <div class="quiz" data-answer="0">
+    <div class="q">3. How does constrained decoding guarantee valid JSON?</div>
+    <div class="opts"><button>It sets the logits of grammar-illegal tokens to −∞ before sampling</button><button>It retries until the output parses</button><button>It fine-tunes the model on JSON</button><button>It post-processes the text with a regex</button></div>
+    <div class="explain">Masking happens at every step, so the sampled token is always legal under the grammar.</div>
+  </div>
+</div>
+
+<nav id="chapter-nav"></nav>
+</article></main>
+<script src="../assets/book.js"></script>
+<script>
+/* ---------------- FIG 3.1: toy tokenizer ---------------- */
+(function () {
+  const COMMON = new Set("the a an and or of to in on is are was be for with as at by it this that from not but have has had you we they he she i my your our can will make makes made serving tokens token costs under fast faster cheap cheaper model models".split(" "));
+  const SUFFIX = ["ization", "ations", "ation", "ingly", "ness", "ment", "able", "ible", "ing", "ers", "est", "ies", "ed", "er", "ly", "s"];
+  function splitWord(w) {
+    const lw = w.toLowerCase();
+    if (w.length <= 5 || COMMON.has(lw)) return [w];
+    for (const s of SUFFIX) {
+      if (lw.endsWith(s) && w.length - s.length >= 3) return splitWord(w.slice(0, -s.length)).concat([s]);
+    }
+    const out = [];
+    for (let i = 0; i < w.length; i += 5) out.push(w.slice(i, i + 5));
+    return out;
+  }
+  function tokenize(text) {
+    const pieces = text.match(/ ?[A-Za-z]+| ?\d{1,3}| ?[^\sA-Za-z\d]+|\s+/g) || [];
+    const toks = [];
+    pieces.forEach((p) => {
+      const m = p.match(/^( ?)([A-Za-z]+)$/);
+      if (m) { const parts = splitWord(m[2]); parts[0] = m[1] + parts[0]; toks.push(...parts); }
+      else toks.push(p);
+    });
+    return toks;
+  }
+  const hash = (s) => { let h = 2166136261; for (const c of s) h = Math.imul(h ^ c.charCodeAt(0), 16777619); return (h >>> 0) % 128000; };
+  const inp = document.getElementById("tk-in"), out = document.getElementById("tk-out"), rd = document.getElementById("tk-read");
+  const cols = ["var(--accent)", "var(--teal)", "var(--indigo)", "var(--amber)", "var(--rose)"];
+  function run() {
+    const toks = tokenize(inp.value);
+    out.innerHTML = toks.map((t, i) => '<span title="id ' + hash(t) + '" style="background:color-mix(in srgb,' + cols[i % 5] + ' 20%, transparent);border-bottom:2px solid ' + cols[i % 5] + '">' + t.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/ /g, "·") + "</span>").join("");
+    const chars = inp.value.length, words = (inp.value.match(/\S+/g) || []).length;
+    rd.innerHTML = [["Characters", chars], ["Words", words], ["Tokens", toks.length], ["Chars / token", toks.length ? (chars / toks.length).toFixed(2) : "–"]]
+      .map(([k, v]) => '<div class="stat"><div class="k">' + k + '</div><div class="v">' + v + "</div></div>").join("") +
+      '<div class="stat" style="grid-column:1/-1"><div class="k">First 12 token IDs (toy)</div><div class="v" style="font-size:13px;word-break:break-all">[' + toks.slice(0, 12).map(hash).join(", ") + (toks.length > 12 ? ", …" : "") + "]</div></div>";
+  }
+  inp.addEventListener("input", run);
+  run();
+})();
+
+/* ---------------- FIG 3.2: sampling playground ---------------- */
+(function () {
+  const C = [["pizza", 5.0], ["sushi", 4.6], ["pasta", 4.3], ["tacos", 3.9], ["chocolate", 3.5], ["ramen", 3.2], ["curry", 3.0], ["cheese", 2.5], ["broccoli", 1.2], ["glue", -1.0]];
+  const bars = document.getElementById("s-bars"), gen = document.getElementById("s-gen"), rd = document.getElementById("s-read");
+  let T = 1, K = 10, P = 1, MP = 0, counts = new Array(C.length).fill(0), nSamples = 0, history = [];
+  const rand = Book.rng(42);
+  bars.innerHTML = C.map(([t]) => '<div class="pbar"><span class="tk">' + t + '</span><div class="track"><div class="fill"></div><div class="hist"></div></div><span class="pct"></span></div>').join("");
+  const rows = [...bars.querySelectorAll(".pbar")];
+  function dist() {
+    let p;
+    if (T === 0) { p = C.map((_, i) => (i === 0 ? 1 : 0)); }
+    else {
+      const z = C.map(([, l]) => l / T), m = Math.max(...z);
+      p = z.map((v) => Math.exp(v - m)); const s = p.reduce((a, b) => a + b, 0); p = p.map((v) => v / s);
+    }
+    const keep = p.map(() => true);
+    C.forEach((_, i) => { if (i >= K) keep[i] = false; });         // already sorted by logit
+    let cum = 0; let cutoff = C.length;
+    for (let i = 0; i < C.length; i++) { cum += p[i]; if (cum >= P - 1e-9) { cutoff = i + 1; break; } }
+    for (let i = cutoff; i < C.length; i++) keep[i] = false;
+    const pmax = Math.max(...p);
+    p.forEach((v, i) => { if (v < MP * pmax) keep[i] = false; });
+    let q = p.map((v, i) => (keep[i] ? v : 0)); const s = q.reduce((a, b) => a + b, 0); q = q.map((v) => v / s);
+    return { raw: p, q, keep };
+  }
+  function draw() {
+    const d = dist();
+    rows.forEach((r, i) => {
+      r.classList.toggle("cut", !d.keep[i]);
+      r.querySelector(".fill").style.width = (d.q[i] * 100) + "%";
+      r.querySelector(".hist").style.width = nSamples ? (counts[i] / nSamples * 100) + "%" : "0%";
+      r.querySelector(".pct").textContent = (d.q[i] * 100).toFixed(1) + "%";
+    });
+    const H = -d.q.reduce((a, v) => a + (v > 0 ? v * Math.log2(v) : 0), 0);
+    rd.innerHTML = [["Tokens kept", d.keep.filter(Boolean).length + " / " + C.length], ["Entropy", H.toFixed(2) + " <small>bits</small>"], ["Top token", (d.q[0] * 100).toFixed(1) + "%"], ["Samples drawn", nSamples]]
+      .map(([k, v]) => '<div class="stat"><div class="k">' + k + '</div><div class="v">' + v + "</div></div>").join("");
+    return d;
+  }
+  function sampleOnce(d) { let r = rand(), acc = 0; for (let i = 0; i < d.q.length; i++) { acc += d.q[i]; if (r < acc) return i; } return d.q.findIndex((v) => v > 0); }
+  const tS = Book.slider("s-t", "s-t-v", (v) => (v === 0 ? "0 (greedy)" : v.toFixed(2)), (v) => { T = v; draw(); });
+  const kS = Book.slider("s-k", "s-k-v", (v) => (v >= 10 ? "off" : v), (v) => { K = v; draw(); });
+  const pS = Book.slider("s-p", "s-p-v", (v) => (v >= 1 ? "off" : v.toFixed(2)), (v) => { P = v; draw(); });
+  const mS = Book.slider("s-m", "s-m-v", (v) => (v === 0 ? "off" : v.toFixed(2)), (v) => { MP = v; draw(); });
+  function resetCounts() { counts = counts.map(() => 0); nSamples = 0; history = []; gen.innerHTML = '<i style="color:var(--muted)">samples appear here…</i>'; draw(); }
+  [tS, kS, pS, mS].forEach((s) => s.addEventListener("change", resetCounts));
+  document.getElementById("s-one").onclick = () => {
+    const d = dist(), i = sampleOnce(d); counts[i]++; nSamples++; history.push(C[i][0]); if (history.length > 14) history.shift();
+    gen.innerHTML = history.map((h) => "<span>My favourite food is " + h + "</span>").slice(-4).join("<br>"); draw();
+  };
+  document.getElementById("s-many").onclick = () => { const d = dist(); for (let n = 0; n < 500; n++) { counts[sampleOnce(d)]++; nSamples++; } draw(); };
+  document.getElementById("s-reset").onclick = resetCounts;
+  const setS = (el, v) => { el.value = v; el.dispatchEvent(new Event("input")); };
+  const PRE = { greedy: [0, 10, 1, 0], code: [0.2, 10, 1, 0], chat: [0.8, 10, 0.95, 0], wild: [1.8, 10, 1, 0] };
+  Book.seg(document.getElementById("s-preset"), (v) => { const p = PRE[v]; setS(tS, p[0]); setS(kS, p[1]); setS(pS, p[2]); setS(mS, p[3]); resetCounts(); });
+  setS(tS, 0.8); setS(pS, 0.95);
+  draw();
+})();
+
+/* ---------------- FIG 3.3: constrained decoding ---------------- */
+(function () {
+  const STEPS = [
+    { cands: [["Sure", .41], ["{", .30], ["The", .2], ["```", .09]], legal: ["{"], note: "The model wants to chat (\"Sure, here's…\"), but the grammar says JSON must start with <code>{</code>. Everything else is masked." },
+    { cands: [["\"sentiment\"", .62], ["\"mood\"", .21], ["\n", .1], ["}", .07]], legal: ["\"sentiment\""], note: "The schema has exactly one required key, so only <code>\"sentiment\"</code> is legal." },
+    { cands: [[":", .97], [" :", .02], [",", .01]], legal: [":", " :"], note: "Here the model already agrees with the grammar — masking changes nothing." },
+    { cands: [[" \"Positive!\"", .44], [" \"positive\"", .38], [" \"very positive\"", .12], [" \"neutral\"", .06]], legal: [" \"positive\"", " \"neutral\""], note: "The model's favourite (\"Positive!\") isn't in the enum. After masking, probability is renormalized over legal values and <code>\"positive\"</code> wins." },
+    { cands: [["}", .88], [",", .1], ["\n}", .02]], legal: ["}", "\n}"], note: "No more keys allowed — the object must close. Done: guaranteed to parse." },
+  ];
+  let i = 0;
+  const out = document.getElementById("cd-out"), cands = document.getElementById("cd-cands"), note = document.getElementById("cd-note");
+  function render() {
+    const done = STEPS.slice(0, i).map((s) => s.cands.find((c) => s.legal.includes(c[0]))[0]);
+    out.textContent = done.join("") || "∅";
+    if (i >= STEPS.length) { cands.innerHTML = ""; note.innerHTML = "<b>Valid JSON:</b> " + done.join(""); return; }
+    const s = STEPS[i];
+    cands.innerHTML = s.cands.map((c) => '<span data-t="' + encodeURIComponent(c[0]) + '">' + c[0].replace(/\n/g, "\\n") + " · " + Math.round(c[1] * 100) + "%</span>").join("");
+    note.innerHTML = "";
+    setTimeout(() => {
+      const spans = [...cands.children];
+      spans.forEach((sp) => { const t = decodeURIComponent(sp.dataset.t); sp.classList.add(s.legal.includes(t) ? "ok" : "no"); });
+      setTimeout(() => { const pick = spans.find((sp) => s.legal.includes(decodeURIComponent(sp.dataset.t))); if (pick) pick.classList.add("pick"); note.innerHTML = s.note; }, 450);
+    }, 400);
+  }
+  document.getElementById("cd-next").onclick = () => { if (i < STEPS.length) { i++; render(); } };
+  document.getElementById("cd-reset").onclick = () => { i = 0; render(); };
+  render();
+})();
+</script>
+</body>
+</html>

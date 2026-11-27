@@ -1,0 +1,297 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Making Attention Fast — The Inference Engineer</title>
+<script>try{var t=localStorage.getItem('ieb-theme');if(t==='light'||t==='dark')document.documentElement.dataset.theme=t}catch(e){}</script>
+<link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=EB+Garamond:ital,wght@0,400;0,500;0,600;0,700;1,400;1,500;1,600&family=Inter:wght@400;500;600&family=IBM+Plex+Mono:wght@400;500;600&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="../assets/book.css">
+</head>
+<body data-root="../" data-chapter="10">
+<main class="main"><article class="content">
+
+<header class="chapter-hero">
+  <div class="bignum">10</div>
+  <div class="kicker">Chapter 10 · Engine Techniques</div>
+  <h1>Making Attention Fast</h1>
+  <p class="lead">Attention is the one part of the transformer whose cost grows with context length. Two families of ideas tame it: smarter <em>kernels</em> that never write the giant attention matrix to memory, and smarter <em>architectures</em> that store far fewer keys and values.</p>
+  <div class="meta"><span>⏱ 22 min read</span><span>▶ 2 interactives</span></div>
+</header>
+
+<div class="objectives">
+  <h4>By the end of this chapter you will</h4>
+  <ul>
+    <li>See why naïve attention is memory-bound and quadratic in memory.</li>
+    <li>Understand <b>FlashAttention</b>: tiling + online softmax, computed entirely in SRAM.</li>
+    <li>Know decode-specific kernels (split-KV / FlashDecoding).</li>
+    <li>Compare MHA, MQA, GQA and MLA, and know why sliding windows help.</li>
+  </ul>
+</div>
+
+<h2><span class="sec">10.1</span>The N² problem</h2>
+<p>For a sequence of N tokens, attention computes an N × N matrix of scores per head, applies softmax row by row, then multiplies by V. Done naïvely — three separate kernels — the N × N matrix is <b>written to HBM, read back for softmax, written again, and read again</b> for the final multiply.</p>
+<p>At N = 32,768 tokens, one head's score matrix is 32k × 32k × 2 bytes ≈ <b>2 GB</b>. Multiply by dozens of heads and layers and naïve attention is both slow (all that traffic is memory-bound) and impossible (it doesn't fit). The FLOPs are fine — it's the <em>memory traffic</em> that kills you.</p>
+
+<h2><span class="sec">10.2</span>FlashAttention: never materialize the matrix</h2>
+<p><b>FlashAttention</b> (Dao et al., 2022) is the textbook example of an IO-aware kernel. It splits Q, K and V into blocks small enough to fit in on-chip SRAM. For each block of queries, it streams through the blocks of keys and values, computing a tile of scores, applying softmax to it, and accumulating into the output — all on-chip. The full N × N matrix never exists anywhere.</p>
+
+<div class="figure wide">
+  <div class="fig-head"><span class="label">FIG 10.1</span><span class="title">Standard attention vs. FlashAttention (causal, 4×4 tiles)</span><span class="badge">animated</span></div>
+  <div class="controls" style="border-top:0;border-bottom:1px solid var(--line)">
+    <div class="seg" id="fa-mode"><button data-v="std">Standard (3 kernels)</button><button data-v="flash" class="on">FlashAttention (fused, tiled)</button></div>
+    <button class="btn" id="fa-restart">↺ Replay</button>
+  </div>
+  <div class="stage"><canvas id="fa"></canvas></div>
+  <div class="caption"><b>Grid = the N×N score matrix, split into tiles.</b> Standard attention computes every tile (even the masked future ones), writes the whole matrix to HBM, then reads it back twice. FlashAttention loads one Q block, streams K/V blocks through SRAM, keeps a running max and sum to do softmax incrementally, skips fully-masked tiles, and writes only the final output. Traffic units are illustrative; at real sequence lengths the N² term dominates and the gap is far larger.</div>
+</div>
+
+<h3>The trick that makes it work: online softmax</h3>
+<p>Softmax needs the maximum and the sum over the whole row — but FlashAttention only sees one tile of the row at a time. The solution is to keep a <b>running max</b> <i>m</i> and <b>running sum</b> <i>ℓ</i>, and whenever a new tile raises the max, rescale what you've accumulated so far:</p>
+<pre data-title="python · online softmax (one query row, streamed in blocks)"><code class="py">
+import numpy as np
+
+def streaming_attention_row(q, K_blocks, V_blocks):
+    m, l = -np.inf, 0.0                           # running max and running sum
+    o = np.zeros(V_blocks[0].shape[1])            # running (unnormalized) output
+    for K, V in zip(K_blocks, V_blocks):          # one SRAM-sized tile at a time
+        s = K @ q / np.sqrt(len(q))               # scores for this tile
+        m_new = max(m, s.max())
+        correction = np.exp(m - m_new)            # rescale everything seen so far
+        p = np.exp(s - m_new)
+        l = l * correction + p.sum()
+        o = o * correction + p @ V
+        m = m_new
+    return o / l                                  # identical to softmax(qK^T)V
+
+# Exact, not an approximation: same result as the full-matrix version.
+</code></pre>
+
+<div class="callout insight">
+  <div class="tag">★ Key idea</div>
+  <p>FlashAttention does <em>the same math</em> — it's exact — but reorders it so that the data stays on-chip. It reduces HBM traffic from O(N²) to roughly O(N²·d²/M) (M = SRAM size) and memory from O(N²) to O(N). This "same FLOPs, far fewer bytes" pattern is the essence of GPU kernel optimization.</p>
+</div>
+
+<h3>The family tree</h3>
+<ul>
+  <li><b>FlashAttention-2</b> — better work partitioning across SMs, ~2× faster than v1.</li>
+  <li><b>FlashAttention-3</b> — Hopper-specific: asynchronous data movement (TMA), warp specialization, FP8 support.</li>
+  <li><b>FlashInfer</b> and engine-specific kernels — optimized for serving: paged KV caches (Chapter 8), variable sequence lengths in one batch, prefix sharing.</li>
+  <li><b>FlashDecoding / split-KV</b> — for decode (one query per sequence), there's little parallelism over queries, so the kernel instead splits the <em>long KV sequence</em> across SMs, computes partial results in parallel, and merges them with the same rescaling trick.</li>
+</ul>
+
+<pre data-title="python · you usually get these kernels for free"><code class="py">
+import torch
+import torch.nn.functional as F
+
+q = torch.randn(1, 32, 4096, 128, device="cuda", dtype=torch.bfloat16)   # [batch, heads, seq, dim]
+k = torch.randn_like(q); v = torch.randn_like(q)
+
+# PyTorch picks a fused flash / memory-efficient kernel automatically when it can
+out = F.scaled_dot_product_attention(q, k, v, is_causal=True)
+# Serving engines (vLLM, SGLang, TensorRT-LLM) ship their own paged-KV attention backends.
+</code></pre>
+
+<h2><span class="sec">10.3</span>Storing fewer keys and values: MHA → MQA → GQA → MLA</h2>
+<p>Kernels make attention faster; <b>architecture</b> decides how much KV cache exists in the first place. Recall from Chapter 5 that decode at long context is dominated by reading the KV cache. Model designers have steadily shrunk it:</p>
+<ul>
+  <li><b>MHA</b> (multi-head attention): every query head has its own K and V head. Most KV.</li>
+  <li><b>MQA</b> (multi-query): all query heads share a <em>single</em> K/V head. Tiny KV, some quality loss.</li>
+  <li><b>GQA</b> (grouped-query): query heads are split into groups; each group shares one K/V head. The modern default (Llama 3, Mistral, Qwen): 8 KV heads for 32–64 query heads.</li>
+  <li><b>MLA</b> (multi-head latent attention, DeepSeek-V2/V3): cache one small compressed <em>latent</em> vector per token and reconstruct per-head K/V from it with learned projections. Very small cache with strong quality.</li>
+</ul>
+
+<div class="figure wide">
+  <div class="fig-head"><span class="label">FIG 10.2</span><span class="title">Who shares keys and values</span><span class="badge">interactive</span></div>
+  <div class="controls" style="border-top:0;border-bottom:1px solid var(--line)">
+    <div class="seg" id="ah-mode"><button data-v="mha">MHA</button><button data-v="gqa" class="on">GQA</button><button data-v="mqa">MQA</button><button data-v="mla">MLA</button></div>
+  </div>
+  <div class="stage"><canvas id="ah"></canvas></div>
+  <div class="caption"><b>Top row:</b> query heads. <b>Bottom row:</b> what's stored in the KV cache. The bar shows cached elements per token per layer for a model with 32 query heads of dimension 128 (GQA with 8 KV heads; MLA with a 512-dim latent + 64-dim positional key, as in DeepSeek-V3). Drawn with 8 query heads for clarity.</div>
+</div>
+
+<h2><span class="sec">10.4</span>Not attending to everything: sliding windows</h2>
+<p><b>Sliding-window attention</b> lets each token attend only to the previous W tokens (e.g. W = 4,096). That layer's KV cache is capped at W tokens no matter how long the conversation gets, and its attention cost becomes linear. Information can still travel further through stacked layers. Mistral 7B used sliding windows; several later model families (e.g. Gemma 2/3) <b>interleave</b> local sliding-window layers with occasional global layers, keeping most of the KV savings while retaining long-range recall.</p>
+<p>Going further, some recent models replace some attention layers entirely with linear-time alternatives (state-space models like Mamba, or linear attention) whose "cache" is a fixed-size state. For an inference engineer, the lesson is: <b>read the model's config</b>. <code>num_key_value_heads</code>, <code>sliding_window</code> and layer types change your memory math dramatically.</p>
+
+<div class="callout example">
+  <div class="tag">● Real world</div>
+  <p>Comparing two 7–8B models for a long-document product: Llama-2-7B (MHA, 32 KV heads) needs ~0.5 MB of KV per token; Llama-3-8B (GQA, 8 KV heads) needs ~0.13 MB. At 32k-token documents that's 17 GB vs 4.3 GB per user — the GQA model serves <b>4× more concurrent users</b> on the same GPU before quality even enters the conversation.</p>
+</div>
+
+<div class="takeaways">
+  <h3>Key takeaways</h3>
+  <ul>
+    <li>Naïve attention is limited by HBM traffic for the N×N score matrix, not by FLOPs.</li>
+    <li>FlashAttention tiles Q/K/V into SRAM and uses online softmax: exact results, O(N) memory, far less traffic.</li>
+    <li>Decode kernels split the KV sequence across SMs (split-KV) and merge with the same rescaling trick.</li>
+    <li>GQA, MQA and MLA shrink the KV cache by sharing or compressing keys/values; sliding windows cap it.</li>
+  </ul>
+</div>
+
+<div class="quiz-block">
+  <h3>Check yourself</h3>
+  <div class="quiz" data-answer="2">
+    <div class="q">1. Is FlashAttention an approximation of attention?</div>
+    <div class="opts"><button>Yes, it drops low-scoring tokens</button><button>Yes, it uses lower precision</button><button>No — it computes exactly the same result, just in a different order with less memory traffic</button><button>Only during training</button></div>
+    <div class="explain">Online softmax with rescaling reproduces the exact softmax; only the order of operations changes.</div>
+  </div>
+  <div class="quiz" data-answer="0">
+    <div class="q">2. A model has 64 query heads and 8 KV heads. Compared to MHA, its KV cache is…</div>
+    <div class="opts"><button>8× smaller</button><button>64× smaller</button><button>The same size</button><button>8× larger</button></div>
+    <div class="explain">KV size scales with KV heads: 8 instead of 64.</div>
+  </div>
+  <div class="quiz" data-answer="3">
+    <div class="q">3. Why do decode kernels split work along the KV sequence?</div>
+    <div class="opts"><button>To reduce FLOPs</button><button>To avoid the causal mask</button><button>Because the KV cache is stored in CPU memory</button><button>With one query per sequence there's too little parallelism otherwise, especially at small batch and long context</button></div>
+    <div class="explain">Splitting the long KV dimension across SMs keeps the whole GPU busy; partial results are merged with the online-softmax trick.</div>
+  </div>
+</div>
+
+<nav id="chapter-nav"></nav>
+</article></main>
+<script src="../assets/book.js"></script>
+<script>
+/* ---------------- FIG 10.1: FlashAttention tiling ---------------- */
+(function () {
+  const T = 4;
+  let mode = "flash";
+  function script(m) {
+    const ev = []; // {tile:[i,j], kind, traffic, label}
+    if (m === "flash") {
+      for (let i = 0; i < T; i++) {
+        ev.push({ load: "Q" + (i + 1), traffic: 1, label: "load Q" + (i + 1) + " into SRAM" });
+        for (let j = 0; j < T; j++) {
+          if (j > i) { ev.push({ tile: [i, j], skip: true, traffic: 0, label: "tile (" + (i + 1) + "," + (j + 1) + ") fully masked → skipped" }); continue; }
+          ev.push({ tile: [i, j], traffic: 2, label: "stream K" + (j + 1) + ",V" + (j + 1) + " · update running max m, sum ℓ, output O" + (i + 1) });
+        }
+        ev.push({ out: i, traffic: 1, label: "normalize O" + (i + 1) + " by ℓ and write it (only HBM write)" });
+      }
+    } else {
+      for (let i = 0; i < T; i++) for (let j = 0; j < T; j++) ev.push({ tile: [i, j], write: true, traffic: j === 0 ? 3 : 2, label: "kernel 1: S = QKᵀ tile (" + (i + 1) + "," + (j + 1) + ") → write to HBM" });
+      ev.push({ pass: "softmax", traffic: 32, label: "kernel 2: read all of S, softmax, write P (N×N) back" });
+      ev.push({ pass: "pv", traffic: 24, label: "kernel 3: read all of P and V, compute O = PV, write O" });
+    }
+    return ev;
+  }
+  let EV = script(mode);
+  const fa = Book.canvas(document.getElementById("fa"), {
+    height: (w) => (w < 620 ? 470 : 360),
+    draw(ctx, w, h, t) {
+      const C = Book.colors();
+      const per = mode === "flash" ? 0.55 : 0.4;
+      const k = Math.min(Math.floor(t / per), EV.length);
+      const narrow = w < 620;
+      const cs = Math.min(narrow ? (w - 120) / T : 56, 56);
+      const gx = narrow ? 50 : 70, gy = 52;
+      Book.text(ctx, "K blocks →", gx, gy - 30, { size: 11, color: C.muted, weight: 600 });
+      for (let j = 0; j < T; j++) Book.text(ctx, "K" + (j + 1), gx + j * cs + cs / 2, gy - 12, { size: 11.5, color: C.teal, align: "center", weight: 700 });
+      for (let i = 0; i < T; i++) Book.text(ctx, "Q" + (i + 1), gx - 16, gy + i * cs + cs / 2, { size: 11.5, color: C.indigo, align: "center", weight: 700 });
+      // state of tiles
+      const state = {};
+      let traffic = 0, cur = null, outs = new Set(), sWritten = 0, passes = [];
+      for (let e = 0; e < k; e++) {
+        const E = EV[e]; traffic += E.traffic;
+        if (E.tile) state[E.tile.join()] = E.skip ? "skip" : E.write ? "hbm" : "done";
+        if (E.out !== undefined) outs.add(E.out);
+        if (E.write) sWritten++;
+        if (E.pass) passes.push(E.pass);
+      }
+      if (k < EV.length) { cur = EV[k]; traffic += 0; }
+      for (let i = 0; i < T; i++) for (let j = 0; j < T; j++) {
+        const s = state[i + "," + j];
+        const x = gx + j * cs, y = gy + i * cs;
+        const masked = j > i;
+        let fill = C.bg2;
+        if (s === "done") fill = Book.alpha(C.accent, 0.35);
+        if (s === "hbm") fill = masked ? Book.alpha(C.muted, 0.35) : Book.alpha(C.amber, 0.5);
+        if (s === "skip") fill = "transparent";
+        Book.box(ctx, x + 2, y + 2, cs - 4, cs - 4, 6, fill, masked ? C.line : C.line2, 1);
+        if (masked && (s === "skip" || !s)) Book.text(ctx, "mask", x + cs / 2, y + cs / 2, { size: 9.5, color: C.muted, align: "center" });
+        if (cur && cur.tile && cur.tile[0] === i && cur.tile[1] === j) { Book.box(ctx, x, y, cs, cs, 7, null, cur.skip ? C.muted : C.accent, 3); }
+      }
+      // output column
+      const ox = gx + T * cs + 18;
+      Book.text(ctx, "O", ox + 14, gy - 12, { size: 11.5, weight: 700, align: "center", color: C.green });
+      for (let i = 0; i < T; i++) {
+        const done = mode === "flash" ? outs.has(i) : passes.includes("pv");
+        Book.box(ctx, ox, gy + i * cs + 4, 28, cs - 8, 5, done ? C.green : C.bg2, C.line2);
+      }
+      // SRAM + HBM panel
+      const px = narrow ? 16 : ox + 60, py = narrow ? gy + T * cs + 26 : gy - 10, pw = narrow ? w - 32 : w - px - 16;
+      Book.box(ctx, px, py, pw, 92, 12, Book.alpha(C.accent, 0.06), C.accent);
+      Book.text(ctx, "SRAM (on-chip)", px + 12, py + 16, { size: 11.5, weight: 700, color: C.accent });
+      if (cur) {
+        const words = cur.label;
+        Book.text(ctx, words.length > 62 && pw < 420 ? words.slice(0, 60) + "…" : words, px + 12, py + 42, { size: 12, color: C.ink });
+        if (mode === "flash" && cur.tile && !cur.skip) Book.text(ctx, "m ← max(m, rowmax(S));  O ← O·e^(m_old−m) + P·V", px + 12, py + 66, { size: 11, mono: true, color: C.ink2 });
+      } else Book.text(ctx, "done ✓", px + 12, py + 42, { size: 13, weight: 700, color: C.green });
+      const hy = py + 108;
+      Book.box(ctx, px, hy, pw, 92, 12, Book.alpha(C.indigo, 0.06), C.indigo);
+      Book.text(ctx, "HBM (off-chip)", px + 12, hy + 16, { size: 11.5, weight: 700, color: C.indigo });
+      if (mode === "std") {
+        const ms = 9;
+        for (let a = 0; a < T; a++) for (let b = 0; b < T; b++) { const on = a * T + b < sWritten; Book.box(ctx, px + pw - 14 - (T - b) * (ms + 2), hy + 10 + a * (ms + 2), ms, ms, 2, on ? (passes.length ? C.rose : C.amber) : C.bg2); }
+        Book.text(ctx, passes.length ? "N×N matrix P" : "N×N matrix S", px + pw - 14 - T * (ms + 2), hy + 62, { size: 10.5, color: C.muted });
+      }
+      const maxT = 92;
+      Book.box(ctx, px + 12, hy + 64, (pw - 24), 14, 7, C.bg2);
+      Book.box(ctx, px + 12, hy + 64, (pw - 24) * Math.min(1, traffic / maxT), 14, 7, mode === "flash" ? C.green : C.red);
+      Book.text(ctx, "HBM traffic: " + traffic + " units", px + 12, hy + 40, { size: 12.5, weight: 700, mono: true, color: mode === "flash" ? C.green : C.red });
+      if (k >= EV.length && t > EV.length * per + 3) fa.t = 0;
+    },
+  });
+  Book.seg(document.getElementById("fa-mode"), (v) => { mode = v; EV = script(v); fa.t = 0; fa.play(); });
+  document.getElementById("fa-restart").onclick = () => { fa.t = 0; fa.play(); };
+})();
+
+/* ---------------- FIG 10.2: attention head sharing ---------------- */
+(function () {
+  let mode = "gqa";
+  const SIZE = { mha: 2 * 32 * 128, gqa: 2 * 8 * 128, mqa: 2 * 1 * 128, mla: 512 + 64 };
+  const ah = Book.canvas(document.getElementById("ah"), {
+    height: 300,
+    draw(ctx, w, h, t) {
+      const C = Book.colors();
+      const Q = 8, qy = 50, ky = 170;
+      const qx = (i) => 40 + (w - 80) * (i + 0.5) / Q;
+      const kvN = mode === "mha" ? 8 : mode === "gqa" ? 2 : 1;
+      const kx = (j) => mode === "mla" ? w / 2 : 40 + (w - 80) * (j + 0.5) / kvN;
+      const grp = (i) => (mode === "mha" ? i : mode === "gqa" ? Math.floor(i / 4) : 0);
+      // links
+      for (let i = 0; i < Q; i++) {
+        const x1 = qx(i), x2 = kx(grp(i));
+        const y2 = mode === "mla" ? ky - 26 : ky - 16;
+        Book.line(ctx, x1, qy + 14, x2, y2, Book.alpha(C.teal, 0.35), 1.5);
+        const p = (t * 0.6 + i / Q) % 1;
+        ctx.beginPath(); ctx.arc(Book.lerp(x2, x1, p), Book.lerp(y2, qy + 14, p), 3, 0, 7); ctx.fillStyle = C.teal; ctx.fill();
+      }
+      for (let i = 0; i < Q; i++) { ctx.beginPath(); ctx.arc(qx(i), qy, 13, 0, 7); ctx.fillStyle = Book.alpha(C.indigo, 0.2); ctx.fill(); ctx.strokeStyle = C.indigo; ctx.lineWidth = 1.5; ctx.stroke(); Book.text(ctx, "q" + (i + 1), qx(i), qy, { size: 10.5, weight: 700, align: "center", color: C.indigo }); }
+      Book.text(ctx, "query heads", 16, 18, { size: 11, color: C.muted, weight: 600 });
+      if (mode === "mla") {
+        Book.box(ctx, w / 2 - 70, ky - 26, 140, 36, 10, Book.alpha(C.amber, 0.25), C.amber, 2);
+        Book.text(ctx, "latent c (512+64)", w / 2, ky - 8, { size: 12, weight: 700, align: "center", color: C.amber });
+        Book.text(ctx, "K, V reconstructed per head via learned up-projections (can be folded into the query/output math)", w / 2, ky + 26, { size: 11, color: C.muted, align: "center" });
+      } else {
+        for (let j = 0; j < kvN; j++) {
+          const bw = Math.min(90, (w - 80) / kvN - 8);
+          Book.box(ctx, kx(j) - bw / 2, ky - 16, bw, 34, 8, Book.alpha(C.teal, 0.2), C.teal, 1.5);
+          Book.text(ctx, "K" + (j + 1) + " V" + (j + 1), kx(j), ky + 1, { size: 11, weight: 700, align: "center", color: C.teal });
+        }
+      }
+      Book.text(ctx, "cached per token", 16, ky + 48, { size: 11, color: C.muted, weight: 600 });
+      // bar
+      const by = h - 60, bwid = w - 220;
+      const frac = SIZE[mode] / SIZE.mha;
+      Book.box(ctx, 190, by, bwid, 18, 6, C.bg2);
+      Book.box(ctx, 190, by, Math.max(4, bwid * frac), 18, 6, mode === "mla" ? C.amber : C.teal);
+      Book.text(ctx, "KV elements/token/layer", 16, by + 9, { size: 11, color: C.muted });
+      Book.text(ctx, SIZE[mode].toLocaleString() + "  (" + (frac * 100).toFixed(frac < 0.1 ? 1 : 0) + "% of MHA)", 190, by + 34, { size: 12.5, weight: 700, mono: true });
+    },
+  });
+  Book.seg(document.getElementById("ah-mode"), (v) => { mode = v; });
+})();
+</script>
+</body>
+</html>

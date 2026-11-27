@@ -1,0 +1,328 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>PagedAttention & Memory — The Inference Engineer</title>
+<script>try{var t=localStorage.getItem('ieb-theme');if(t==='light'||t==='dark')document.documentElement.dataset.theme=t}catch(e){}</script>
+<link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=EB+Garamond:ital,wght@0,400;0,500;0,600;0,700;1,400;1,500;1,600&family=Inter:wght@400;500;600&family=IBM+Plex+Mono:wght@400;500;600&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="../assets/book.css">
+</head>
+<body data-root="../" data-chapter="8">
+<main class="main"><article class="content">
+
+<header class="chapter-hero">
+  <div class="bignum">08</div>
+  <div class="kicker">Chapter 8 · Engine Techniques</div>
+  <h1>PagedAttention &amp; Memory</h1>
+  <p class="lead">Operating systems solved memory fragmentation decades ago with virtual memory and pages. In 2023, the vLLM team applied the same idea to the KV cache — and roughly doubled to quadrupled serving throughput overnight.</p>
+  <div class="meta"><span>⏱ 18 min read</span><span>▶ 2 interactives</span></div>
+</header>
+
+<div class="objectives">
+  <h4>By the end of this chapter you will</h4>
+  <ul>
+    <li>Explain the three kinds of KV-cache memory waste in naïve allocators.</li>
+    <li>Understand blocks, block tables and how PagedAttention reads non-contiguous memory.</li>
+    <li>See how paging enables <b>sharing</b>: parallel sampling, beam search and prefix caching.</li>
+    <li>Design prompts that get the most out of automatic prefix caching.</li>
+  </ul>
+</div>
+
+<h2><span class="sec">8.1</span>The fragmentation problem</h2>
+<p>Before paging, serving systems stored each sequence's KV cache in one contiguous chunk of GPU memory. Since nobody knows in advance how long an answer will be, they reserved space for the <b>maximum</b> possible length. This wastes memory in three ways:</p>
+<ul>
+  <li><b>Reservation waste</b> — space reserved for tokens that haven't been generated yet (and might never be).</li>
+  <li><b>Internal fragmentation</b> — the request finishes early; the rest of its reservation was never used.</li>
+  <li><b>External fragmentation</b> — free memory exists, but in gaps too small for a new contiguous reservation.</li>
+</ul>
+<p>The vLLM paper (Kwon et al., 2023) measured that in existing systems only about <b>20–38%</b> of KV-cache memory actually held token data. Since KV memory caps the batch size, and batch size drives throughput, this was leaving most of the GPU's potential unused.</p>
+
+<h2><span class="sec">8.2</span>Pages for the KV cache</h2>
+<p><b>PagedAttention</b> divides the KV cache into fixed-size <b>blocks</b> — say 16 tokens each. A sequence gets a new block only when its previous one is full. Blocks can live anywhere in GPU memory; each sequence has a <b>block table</b> mapping its logical blocks (0, 1, 2, …) to physical block numbers, exactly like a page table in an operating system. The attention kernel is written to follow the block table and gather keys and values from wherever they sit.</p>
+<p>Result: waste is limited to the unfilled part of each sequence's <em>last</em> block — at most 15 tokens per sequence. The paper reported under 4% waste.</p>
+
+<div class="figure wide">
+  <div class="fig-head"><span class="label">FIG 8.1</span><span class="title">Same traffic, two allocators, same GPU memory (128 blocks)</span><span class="badge">animated</span></div>
+  <div class="stage"><canvas id="pg"></canvas></div>
+  <div class="controls">
+    <button class="btn" id="pg-toggle">⏸ Pause</button>
+    <button class="btn" id="pg-restart">↺ Restart</button>
+    <div class="legend"><span><i style="background:var(--accent)"></i>block holding real tokens</span><span><i style="background:repeating-linear-gradient(45deg,var(--line-2) 0 3px,transparent 3px 6px)"></i>reserved, empty</span><span><i style="background:var(--bg-2);border:1px solid var(--line-2)"></i>free</span></div>
+  </div>
+  <div class="readout" id="pg-read"></div>
+  <div class="caption"><b>Left:</b> every request reserves 20 contiguous blocks up front (its max length). Most of that reservation stays empty, so only a handful of requests fit. <b>Right:</b> blocks are handed out one at a time, wherever there's space. Many more requests run concurrently on the same memory — which is directly more throughput. The block table of the oldest running request is shown underneath.</div>
+</div>
+
+<pre data-title="python · toy_block_manager.py"><code class="py">
+class BlockManager:
+    def __init__(self, num_blocks, block_size=16):
+        self.block_size = block_size
+        self.free = list(range(num_blocks))          # physical block ids
+        self.tables = {}                             # seq_id -> [physical ids]
+        self.lengths = {}                            # seq_id -> tokens stored
+
+    def append_token(self, seq_id):
+        n = self.lengths.get(seq_id, 0)
+        if n % self.block_size == 0:                 # last block full (or first token)
+            if not self.free:
+                raise MemoryError("preempt someone!")
+            self.tables.setdefault(seq_id, []).append(self.free.pop())
+        self.lengths[seq_id] = n + 1
+
+    def physical_slot(self, seq_id, pos):            # what the attention kernel does
+        block = self.tables[seq_id][pos // self.block_size]
+        return block, pos % self.block_size
+
+    def release(self, seq_id):
+        self.free.extend(self.tables.pop(seq_id, []))
+        self.lengths.pop(seq_id, None)
+</code></pre>
+
+<div class="callout analogy">
+  <div class="tag">◆ Analogy</div>
+  <p>Contiguous allocation is a restaurant that seats every party at a 20-person table "in case more friends show up". Paging is a restaurant that seats you at a two-top and pushes another small table over whenever someone else arrives — tables don't even have to be next to each other, because the waiter keeps a list of which tables belong to your party.</p>
+</div>
+
+<h2><span class="sec">8.3</span>Sharing: the hidden superpower</h2>
+<p>Once sequences are just lists of block pointers, two sequences can point at the <em>same</em> physical blocks. Blocks get a <b>reference count</b>; when a sequence needs to write into a shared block, it gets its own copy first (<b>copy-on-write</b>). This makes several things cheap:</p>
+<ul>
+  <li><b>Parallel sampling</b> (<code>n=4</code> answers for one prompt) — the prompt's KV is stored once, not four times.</li>
+  <li><b>Beam search</b> — beams share their common history.</li>
+  <li><b>Prefix caching</b> — different requests that start with the same text (a system prompt, few-shot examples, a document) reuse each other's KV blocks and <em>skip that prefill entirely</em>.</li>
+</ul>
+
+<div class="figure wide">
+  <div class="fig-head"><span class="label">FIG 8.2</span><span class="title">Three chats sharing one system prompt</span><span class="badge">animated</span></div>
+  <div class="stage"><canvas id="px"></canvas></div>
+  <div class="controls"><button class="btn" id="px-restart">↺ Replay</button></div>
+  <div class="caption"><b>The 3 system-prompt blocks are computed once</b> (when chat A arrives) and then referenced by chats B and C — note the reference counts. Each chat only computes and stores its own unique blocks. B and C skip the system prompt's prefill entirely, so their TTFT drops too.</div>
+</div>
+
+<h2><span class="sec">8.4</span>Automatic prefix caching in practice</h2>
+<p>Engines identify reusable blocks by hashing their contents <em>together with everything before them</em> (a block is only reusable if the whole prefix matches). Finished requests' blocks aren't freed immediately; they're kept in an LRU cache until memory is needed. SGLang's <b>RadixAttention</b> organizes cached prefixes in a radix tree, making lookups and eviction efficient for workloads with lots of branching (agents, multi-turn chat, tree search).</p>
+
+<div class="callout example">
+  <div class="tag">● Real world</div>
+  <p>A customer-support bot has a 3,000-token system prompt (policies, tone, tool definitions) and user messages of ~100 tokens. Without prefix caching, every request prefills 3,100 tokens. With it, the 3,000-token prefix is computed once and reused: <b>~97% of prefill work disappears</b>, TTFT drops sharply, and the GPU serves far more users. Multi-turn chat benefits the same way — each turn's history is already cached from the previous turn. This is also why many API providers offer discounted "cached input" token prices.</p>
+</div>
+
+<div class="callout insight">
+  <div class="tag">★ Key idea · prompt layout matters</div>
+  <p>Prefix caching only matches from the <b>start</b> of the prompt. Put stable content first (system prompt, tools, examples, documents) and variable content last (user question, timestamp). A single changing token near the top — like today's date in the first line — invalidates the cache for everything after it.</p>
+</div>
+
+<pre data-title="python · prefix caching in vLLM"><code class="py">
+import time
+from vllm import LLM, SamplingParams
+
+llm = LLM(model="meta-llama/Llama-3.1-8B-Instruct", enable_prefix_caching=True)
+system = open("support_policies.txt").read()            # ~3k tokens, identical for everyone
+params = SamplingParams(max_tokens=64)
+
+for q in ["Where is my order?", "How do I get a refund?", "Change my address"]:
+    t0 = time.perf_counter()
+    llm.generate([system + "\n\nUser: " + q], params)
+    print(f"{q!r}: {time.perf_counter() - t0:.3f}s")   # first call slow, later calls faster
+</code></pre>
+
+<h2><span class="sec">8.5</span>When memory runs out anyway</h2>
+<p>Paging makes memory use efficient, not infinite. If running sequences grow until no free blocks remain, the scheduler preempts a sequence (usually the newest). It can either <b>recompute</b> (free its blocks, and later redo its prefill — cheap for short sequences) or <b>swap</b> (copy its blocks to CPU memory over PCIe and back later). Modern engines mostly prefer recompute, and some offload cached prefixes to CPU or SSD tiers to extend prefix-cache capacity (Chapter 14).</p>
+
+<div class="takeaways">
+  <h3>Key takeaways</h3>
+  <ul>
+    <li>Contiguous max-length reservations wasted most KV memory; paging cuts waste to under ~4%.</li>
+    <li>Blocks + block tables = virtual memory for the KV cache; the attention kernel follows the table.</li>
+    <li>Shared blocks with reference counts and copy-on-write make parallel sampling, beams and prefix reuse cheap.</li>
+    <li>Prefix caching skips prefill for repeated prefixes — design prompts with stable content first.</li>
+  </ul>
+</div>
+
+<div class="quiz-block">
+  <h3>Check yourself</h3>
+  <div class="quiz" data-answer="1">
+    <div class="q">1. With 16-token blocks, what's the maximum wasted KV space per sequence under paging?</div>
+    <div class="opts"><button>Half its length</button><button>15 tokens (the unfilled part of its last block)</button><button>Its maximum length</button><button>Zero</button></div>
+    <div class="explain">Only the tail of the last block can be empty.</div>
+  </div>
+  <div class="quiz" data-answer="2">
+    <div class="q">2. Your app puts <code>Current time: 14:03:22</code> as the first line of every prompt. What happens to prefix caching?</div>
+    <div class="opts"><button>Nothing, caching ignores timestamps</button><button>It works but uses more memory</button><button>It almost never hits, because the prefix differs from the very first block</button><button>It crashes</button></div>
+    <div class="explain">Block hashes include the entire prefix; a changing first line makes every request unique. Move it to the end.</div>
+  </div>
+  <div class="quiz" data-answer="0">
+    <div class="q">3. What does copy-on-write protect against?</div>
+    <div class="opts"><button>One sequence overwriting a block that other sequences share</button><button>Running out of CPU memory</button><button>Tokenizer errors</button><button>Slow HBM</button></div>
+    <div class="explain">A shared block is copied before the writer modifies it, so other sharers keep their data.</div>
+  </div>
+</div>
+
+<nav id="chapter-nav"></nav>
+</article></main>
+<script src="../assets/book.js"></script>
+<script>
+/* ---------------- FIG 8.1: contiguous vs paged ---------------- */
+(function () {
+  const ROWS = 8, COLS = 16, NB = ROWS * COLS, RES = 20, TICK = 0.32;
+  function makeSim(paged) {
+    const rand = Book.rng(11);
+    return {
+      paged, rand, cells: new Array(NB).fill(null), reqs: [], nextId: 1, done: 0, ticks: 0,
+      newTarget() { return 3 + Math.floor(this.rand() * 15); },
+      step() {
+        this.ticks++;
+        // grow / finish
+        this.reqs.forEach((r) => {
+          if (r.len >= r.target) { r.finished = true; return; }
+          if (this.paged) {
+            const f = this.cells.findIndex((c, i) => c === null && ((i * 37 + r.id * 11) % 3 !== 0 || this.cells.filter((x) => x === null).length < 20));
+            const free = f >= 0 ? f : this.cells.indexOf(null);
+            if (free >= 0) { this.cells[free] = r.id; r.blocks.push(free); r.len++; } else r.stall = true;
+          } else { r.len++; }
+        });
+        this.reqs.filter((r) => r.finished).forEach((r) => {
+          this.done++;
+          if (this.paged) r.blocks.forEach((b) => (this.cells[b] = null));
+          else for (let i = r.start; i < r.start + RES; i++) this.cells[i] = null;
+        });
+        this.reqs = this.reqs.filter((r) => !r.finished);
+        if (this.paged && this.reqs.some((r) => r.stall)) { // out of blocks: preempt the newest sequence
+          const v = this.reqs.reduce((x, y) => (x.id > y.id ? x : y));
+          v.blocks.forEach((bk) => (this.cells[bk] = null));
+          this.reqs = this.reqs.filter((x) => x !== v);
+          this.reqs.forEach((x) => (x.stall = false));
+        }
+        // admit
+        for (let tries = 0; tries < 3; tries++) {
+          if (this.paged) {
+            const freeN = this.cells.filter((c) => c === null).length;
+            if (freeN < 8) break;
+            const scattered = [];
+            this.cells.forEach((c, i) => { if (c === null) scattered.push(i); });
+            const pick = scattered[Math.floor(this.rand() * scattered.length)];
+            const r = { id: this.nextId++, target: this.newTarget(), len: 1, blocks: [pick] };
+            this.cells[pick] = r.id; this.reqs.push(r);
+          } else {
+            let start = -1;
+            for (let i = 0; i + RES <= NB; i++) { let ok = true; for (let j = i; j < i + RES; j++) if (this.cells[j] !== null) { ok = false; i = j; break; } if (ok) { start = i; break; } }
+            if (start < 0) break;
+            const r = { id: this.nextId++, target: this.newTarget(), len: 1, start };
+            for (let j = start; j < start + RES; j++) this.cells[j] = r.id;
+            this.reqs.push(r);
+          }
+        }
+      },
+    };
+  }
+  let sims, acc;
+  const reset = () => { sims = [makeSim(false), makeSim(true)]; acc = 0; for (let i = 0; i < 3; i++) sims.forEach((s) => s.step()); };
+  reset();
+  const rd = document.getElementById("pg-read");
+  const pg = Book.canvas(document.getElementById("pg"), {
+    height: (w) => (w < 640 ? 640 : 360),
+    draw(ctx, w, h, t, dt) {
+      const C = Book.colors();
+      acc += dt;
+      while (acc > TICK) { acc -= TICK; sims.forEach((s) => s.step()); if (sims[1].ticks > 400) reset(); }
+      const narrow = w < 640;
+      sims.forEach((S, si) => {
+        const px = narrow ? 0 : si * w / 2, py = narrow ? si * h / 2 : 0, pw = narrow ? w : w / 2, ph = narrow ? h / 2 : h;
+        Book.text(ctx, S.paged ? "Paged blocks (vLLM-style)" : "Contiguous max-length reservations", px + 14, py + 18, { weight: 700, size: 14, serif: true, color: S.paged ? C.teal : C.accent });
+        const cs = Math.min((pw - 28) / COLS, (ph - 110) / ROWS);
+        const gx = px + 14, gy = py + 34;
+        const owner = {};
+        S.reqs.forEach((r) => (owner[r.id] = r));
+        for (let i = 0; i < NB; i++) {
+          const x = gx + (i % COLS) * cs, y = gy + Math.floor(i / COLS) * cs;
+          const id = S.cells[i];
+          if (id === null) { Book.box(ctx, x + 1, y + 1, cs - 2, cs - 2, 3, C.bg2, C.line); continue; }
+          const r = owner[id], col = C.palette[id % C.palette.length];
+          let filled = true;
+          if (!S.paged && r) filled = i - r.start < r.len;
+          if (filled) { Book.box(ctx, x + 1, y + 1, cs - 2, cs - 2, 3, col); if (cs > 18) Book.text(ctx, "" + id, x + cs / 2, y + cs / 2, { size: 9.5, color: "#fff", align: "center", weight: 700 }); }
+          else {
+            Book.box(ctx, x + 1, y + 1, cs - 2, cs - 2, 3, Book.alpha(col, 0.12));
+            ctx.save(); ctx.beginPath(); ctx.rect(x + 1, y + 1, cs - 2, cs - 2); ctx.clip();
+            ctx.strokeStyle = Book.alpha(col, 0.5); ctx.lineWidth = 1;
+            for (let k = -cs; k < cs; k += 5) { ctx.beginPath(); ctx.moveTo(x + k, y + cs); ctx.lineTo(x + k + cs, y); ctx.stroke(); }
+            ctx.restore();
+          }
+        }
+        const used = S.reqs.reduce((a, r) => a + r.len, 0);
+        const held = S.cells.filter((c) => c !== null).length;
+        const yy = gy + ROWS * cs + 18;
+        Book.text(ctx, "running: " + S.reqs.length + "  ·  finished: " + S.done, px + 14, yy, { size: 12, mono: true, weight: 650, color: C.ink2 });
+        Book.text(ctx, "real data: " + Math.round(used / NB * 100) + "%  ·  reserved-but-empty: " + Math.round((held - used) / NB * 100) + "%", px + 14, yy + 18, { size: 12, mono: true, weight: 650, color: (held - used) / NB > 0.2 ? C.red : C.green });
+        if (S.paged && S.reqs.length) {
+          const r = S.reqs.reduce((a, b) => (a.id < b.id ? a : b));
+          const tbl = r.blocks.slice(0, 8).map((b, i) => i + "→" + b).join("  ") + (r.blocks.length > 8 ? "  …" : "");
+          Book.text(ctx, "block table req " + r.id + ":  " + tbl, px + 14, yy + 38, { size: 11, mono: true, color: C.teal });
+        }
+      });
+      if (!narrow) Book.line(ctx, w / 2, 10, w / 2, h - 10, C.line);
+      const a = sims[0], b = sims[1];
+      rd.innerHTML = [["Contiguous: running", a.reqs.length], ["Paged: running", b.reqs.length], ["Contiguous: finished", a.done], ["Paged: finished", b.done], ["Paged throughput gain", a.done > 0 ? (b.done / a.done).toFixed(1) + "×" : "…"]]
+        .map(([k, v]) => '<div class="stat"><div class="k">' + k + '</div><div class="v">' + v + "</div></div>").join("");
+    },
+  });
+  const tg = document.getElementById("pg-toggle");
+  tg.onclick = () => { pg.toggle(); tg.textContent = pg.playing ? "⏸ Pause" : "▶ Play"; };
+  document.getElementById("pg-restart").onclick = () => { reset(); pg.t = 0; pg.play(); tg.textContent = "⏸ Pause"; };
+})();
+
+/* ---------------- FIG 8.2: prefix sharing ---------------- */
+(function () {
+  const CHATS = [{ n: "Chat A", u: 2 }, { n: "Chat B", u: 1 }, { n: "Chat C", u: 2 }];
+  const px = Book.canvas(document.getElementById("px"), {
+    height: (w) => (w < 600 ? 420 : 330),
+    draw(ctx, w, h, T) {
+      const C = Book.colors();
+      const t = T % 11;
+      const phase = Math.min(3, Math.floor(t / 2.6) + 1); // 1..3 chats arrived
+      const narrow = w < 600;
+      const lx = 16, lw = narrow ? w - 32 : w * 0.46;
+      const rx = narrow ? 16 : w * 0.56, ry = narrow ? 230 : 40;
+      Book.text(ctx, "Logical sequences", lx, 18, { weight: 700, size: 13, color: C.muted });
+      Book.text(ctx, "Physical KV blocks in GPU memory", rx, ry - 22, { weight: 700, size: 13, color: C.muted });
+      const bs = narrow ? 30 : 36;
+      // physical blocks: S0,S1,S2 then unique ones
+      const phys = [];
+      ["S", "S", "S"].forEach((_, i) => phys.push({ k: "sys" + i, label: "sys " + (i + 1), col: C.indigo }));
+      CHATS.forEach((c, ci) => { for (let u = 0; u < c.u; u++) phys.push({ k: "c" + ci + u, label: String.fromCharCode(65 + ci) + (u + 1), col: C.palette[[0, 1, 3][ci]], owner: ci }); });
+      const visible = phys.filter((p) => p.owner === undefined ? phase >= 1 : p.owner < phase);
+      const ppos = {};
+      const perRow = Math.floor((w - rx - 16) / (bs + 8));
+      visible.forEach((p, i) => {
+        const x = rx + (i % perRow) * (bs + 8), y = ry + Math.floor(i / perRow) * (bs + 26);
+        ppos[p.k] = [x, y];
+        Book.box(ctx, x, y, bs, bs, 6, p.col);
+        Book.text(ctx, p.label, x + bs / 2, y + bs / 2, { size: 10.5, color: "#fff", align: "center", weight: 700 });
+        if (p.owner === undefined) Book.text(ctx, "ref " + phase, x + bs / 2, y + bs + 10, { size: 10, color: C.indigo, align: "center", weight: 700, mono: true });
+      });
+      // logical rows
+      CHATS.forEach((c, ci) => {
+        if (ci >= phase) return;
+        const y = 34 + ci * (narrow ? 60 : 82);
+        const appear = Book.clamp((t - ci * 2.6) / 0.8, 0, 1);
+        ctx.globalAlpha = appear;
+        Book.text(ctx, c.n, lx, y + 12, { weight: 700, size: 13 });
+        const items = ["sys0", "sys1", "sys2"].concat(Array.from({ length: c.u }, (_, u) => "c" + ci + u));
+        items.forEach((k, j) => {
+          const x = lx + 64 + j * (bs * 0.8 + 6);
+          const p = phys.find((q) => q.k === k);
+          Book.box(ctx, x, y, bs * 0.8, bs * 0.8, 5, Book.alpha(p.col, 0.25), p.col);
+          Book.text(ctx, "" + j, x + bs * 0.4, y + bs * 0.4, { size: 10, align: "center", color: p.col, weight: 700 });
+        });
+        ctx.globalAlpha = 1;
+      });
+      const naive = CHATS.slice(0, phase).reduce((a, c) => a + 3 + c.u, 0), shared = visible.length;
+      Book.text(ctx, "blocks stored: " + shared + "   vs   " + naive + " without sharing" + (phase > 1 ? "   (saved " + (naive - shared) + ", and " + (phase - 1) * 3 + " blocks of prefill skipped)" : ""), 16, h - 16, { size: 12, mono: true, weight: 650, color: phase > 1 ? C.green : C.ink2 });
+    },
+  });
+  document.getElementById("px-restart").onclick = () => { px.t = 0; px.play(); };
+})();
+</script>
+</body>
+</html>

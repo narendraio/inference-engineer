@@ -1,0 +1,322 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Parallelism & Mixture of Experts — The Inference Engineer</title>
+<script>try{var t=localStorage.getItem('ieb-theme');if(t==='light'||t==='dark')document.documentElement.dataset.theme=t}catch(e){}</script>
+<link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=EB+Garamond:ital,wght@0,400;0,500;0,600;0,700;1,400;1,500;1,600&family=Inter:wght@400;500;600&family=IBM+Plex+Mono:wght@400;500;600&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="../assets/book.css">
+</head>
+<body data-root="../" data-chapter="12">
+<main class="main"><article class="content">
+
+<header class="chapter-hero">
+  <div class="bignum">12</div>
+  <div class="kicker">Chapter 12 · Scale &amp; Production</div>
+  <h1>Parallelism &amp; Mixture of Experts</h1>
+  <p class="lead">Frontier models don't fit on one GPU, and popular products need more throughput than one GPU can give. There are four basic ways to spread a model across many GPUs. Each one trades memory, latency and communication differently.</p>
+  <div class="meta"><span>⏱ 24 min read</span><span>▶ 3 interactives</span></div>
+</header>
+
+<div class="objectives">
+  <h4>By the end of this chapter you will</h4>
+  <ul>
+    <li>Distinguish data, tensor, pipeline and expert parallelism, and what each one communicates.</li>
+    <li>Understand Mixture-of-Experts models: total vs. active parameters, routing, load balance.</li>
+    <li>Pick a parallelism layout for a model and a cluster.</li>
+    <li>Estimate whether a model fits, and how much KV room remains.</li>
+  </ul>
+</div>
+
+<h2><span class="sec">12.1</span>Three reasons to use more GPUs</h2>
+<ol>
+  <li><b>It doesn't fit.</b> Llama-3-70B in BF16 is 140 GB; DeepSeek-V3 in FP8 is ~670 GB.</li>
+  <li><b>You need more throughput.</b> One GPU can only serve so many tokens per second.</li>
+  <li><b>You need lower latency.</b> Splitting the weights means each GPU reads fewer bytes per step, so each step is faster.</li>
+</ol>
+<p>Different strategies address different reasons. Step through them below.</p>
+
+<div class="figure wide">
+  <div class="fig-head"><span class="label">FIG 12.1</span><span class="title">Four ways to use four GPUs</span><span class="badge">animated</span></div>
+  <div class="controls" style="border-top:0;border-bottom:1px solid var(--line)">
+    <div class="seg" id="pp-mode"><button data-v="dp" class="on">Data (replicas)</button><button data-v="tp">Tensor</button><button data-v="pp">Pipeline</button><button data-v="ep">Expert</button></div>
+  </div>
+  <div class="stage"><canvas id="par"></canvas></div>
+  <div class="caption" id="par-cap"></div>
+</div>
+
+<h2><span class="sec">12.2</span>Data parallelism: replicas</h2>
+<p>The simplest: run independent copies of the model, and put a load balancer in front. No communication between GPUs during inference. Throughput scales linearly with replicas. It doesn't help if the model doesn't fit on one GPU, and it doesn't make any single request faster. In practice, data parallelism is the <em>outer</em> layer: you build one "replica" (maybe spanning several GPUs) and then run many replicas.</p>
+
+<h2><span class="sec">12.3</span>Tensor parallelism: split every matrix</h2>
+<p>Tensor parallelism (TP), popularized by Megatron-LM, splits each weight matrix across GPUs. In the MLP, the first matrix is split by columns and the second by rows, so each GPU computes a partial result, and one <b>all-reduce</b> (sum across GPUs) combines them. Attention is split by heads in the same way. That's two all-reduces per layer, every step.</p>
+<ul>
+  <li><b>Pro:</b> each GPU holds and reads 1/N of the weights → per-token latency drops nearly N× in the memory-bound regime.</li>
+  <li><b>Con:</b> communication on every layer, so it needs very fast links. TP is almost always kept inside one NVLink-connected node (TP ≤ 8).</li>
+</ul>
+
+<h2><span class="sec">12.4</span>Pipeline parallelism: split the layers</h2>
+<p>Pipeline parallelism (PP) gives each GPU a contiguous range of layers: GPU 0 has layers 1–20, GPU 1 has 21–40, and so on. Only the activations pass between stages — a small amount of data — so PP works fine across slower links between nodes.</p>
+<p>The catch: one token must pass through every stage <em>in order</em>, so PP does not cut per-token latency. To keep all stages busy, the engine sends several <b>micro-batches</b> through the pipeline at once. Idle stages at the start and end are called <b>bubbles</b>.</p>
+
+<h2><span class="sec">12.5</span>Mixture of Experts</h2>
+<p>A <b>Mixture-of-Experts (MoE)</b> model replaces each dense MLP with many smaller "expert" MLPs plus a tiny <b>router</b>. For each token, the router picks the top-k experts (often 2–8), and only those run. The model has a huge total parameter count but each token uses only a fraction of them.</p>
+
+<div class="figure wide">
+  <div class="fig-head"><span class="label">FIG 12.2</span><span class="title">A router sends each token to its top-2 of 8 experts</span><span class="badge">animated</span></div>
+  <div class="stage"><canvas id="moe"></canvas></div>
+  <div class="controls">
+    <div class="seg" id="moe-bal"><button data-v="1" class="on">Balanced router</button><button data-v="0">Skewed router</button></div>
+  </div>
+  <div class="caption"><b>Bars show how many tokens each expert received.</b> With a skewed router, a few "hot" experts get most of the tokens. In expert parallelism the GPU holding them becomes the bottleneck while others idle — which is why MoE training uses load-balancing losses and serving systems may replicate hot experts.</div>
+</div>
+
+<div class="table-wrap"><table>
+  <tr><th>Model</th><th>Total params</th><th>Active per token</th><th>Experts</th></tr>
+  <tr><td>Mixtral 8×7B</td><td class="num">46.7B</td><td class="num">12.9B</td><td>8, top-2</td></tr>
+  <tr><td>DeepSeek-V3</td><td class="num">671B</td><td class="num">37B</td><td>256 routed (top-8) + 1 shared</td></tr>
+</table></div>
+
+<div class="callout insight">
+  <div class="tag">★ Key idea · MoE memory vs. MoE speed</div>
+  <p><b>Memory</b> is set by <em>total</em> parameters: every expert must be loaded somewhere. <b>Compute</b> per token is set by <em>active</em> parameters. For decode bandwidth, it depends on the batch: with one user, only the chosen experts' weights are read (fast, like a 37B model). With a big batch, the tokens collectively touch almost every expert, so almost all weights are read each step. MoE models therefore need big batches and many GPUs to be efficient — they are "cheap per token at scale", not "cheap to host".</p>
+</div>
+
+<h3>Expert parallelism</h3>
+<p>Expert parallelism (EP) places different experts on different GPUs. Each step, tokens are sent to whichever GPU owns their chosen experts (an <b>all-to-all</b> exchange), processed, and sent back. Attention layers are usually handled with data or tensor parallelism, while the expert layers use EP. Large MoE deployments spread experts across dozens of GPUs, and balancing that load is a big part of the engineering.</p>
+
+<h2><span class="sec">12.6</span>Choosing a layout</h2>
+<div class="table-wrap"><table>
+  <tr><th>Situation</th><th>Typical choice</th></tr>
+  <tr><td>Model fits on one GPU, need more throughput</td><td>Data parallel replicas</td></tr>
+  <tr><td>Model needs 2–8 GPUs, all in one node</td><td>Tensor parallel inside the node (TP = 2, 4 or 8), then replicas</td></tr>
+  <tr><td>Model needs more than one node</td><td>TP inside each node + PP across nodes</td></tr>
+  <tr><td>Large MoE</td><td>Expert parallel for experts, DP/TP for attention, many GPUs</td></tr>
+  <tr><td>Extremely long contexts (1M tokens)</td><td>Add context/sequence parallelism: split the sequence across GPUs</td></tr>
+</table></div>
+
+<div class="callout warn">
+  <div class="tag">▲ Watch out</div>
+  <p>More TP is not always better. A model that fits on 2 GPUs might give <em>more total throughput</em> as four TP=2 replicas than as two TP=4 replicas, because communication overhead grows with TP degree. Use the smallest TP that fits with enough KV room, then scale out with replicas, and measure.</p>
+</div>
+
+<div class="figure">
+  <div class="fig-head"><span class="label">FIG 12.3</span><span class="title">Will it fit? (per GPU, with tensor parallelism)</span><span class="badge">interactive</span></div>
+  <div class="controls" style="border-top:0;border-bottom:1px solid var(--line)">
+    <select id="fit-m"><option value="8">8B dense</option><option value="70" selected>70B dense</option><option value="405">405B dense</option><option value="671">671B MoE (DeepSeek-V3)</option></select>
+    <select id="fit-g"><option value="24">L4 24 GB</option><option value="48">L40S 48 GB</option><option value="80" selected>H100 80 GB</option><option value="141">H200 141 GB</option><option value="192">B200/MI300X ~192 GB</option></select>
+    <div class="seg" id="fit-p"><button data-v="2" class="on">BF16</button><button data-v="1">FP8</button><button data-v="0.53">INT4</button></div>
+  </div>
+  <div class="stage" style="padding:16px 18px" id="fit-out"></div>
+  <div class="caption">Assumes 90% of GPU memory usable and weights split evenly across GPUs. "KV room" is what's left per GPU for the KV cache (and therefore for concurrent users). Real engines need a few extra GB for activations and CUDA graphs.</div>
+</div>
+
+<pre data-title="python · multi-GPU serving with vLLM"><code class="py">
+from vllm import LLM
+
+# One node, 4 GPUs, tensor parallel
+llm = LLM(model="meta-llama/Llama-3.1-70B-Instruct", tensor_parallel_size=4)
+
+# Two nodes of 8 GPUs: TP inside each node, PP across nodes
+llm = LLM(model="meta-llama/Llama-3.1-405B-Instruct-FP8",
+          tensor_parallel_size=8, pipeline_parallel_size=2)
+
+# MoE with expert parallelism for the expert layers
+llm = LLM(model="deepseek-ai/DeepSeek-V3", tensor_parallel_size=8, enable_expert_parallel=True)
+
+# CLI equivalent:  vllm serve meta-llama/Llama-3.1-70B-Instruct --tensor-parallel-size 4
+</code></pre>
+
+<div class="callout example">
+  <div class="tag">● Real world</div>
+  <p>A team serving Llama-3-70B on an 8×H100 node compared layouts. One TP=8 replica gave the lowest latency per token, but four TP=2 replicas in FP8 gave about 1.5× more total tokens per second for their chat traffic, with latency still inside their SLO. They chose four replicas, and kept a TP=8 configuration ready for a premium low-latency tier.</p>
+</div>
+
+<div class="takeaways">
+  <h3>Key takeaways</h3>
+  <ul>
+    <li>Data parallel = replicas, for throughput. Tensor parallel = split matrices, for fit and latency, needs NVLink. Pipeline parallel = split layers, for fit across nodes. Expert parallel = spread MoE experts.</li>
+    <li>TP needs two all-reduces per layer; keep it inside a node.</li>
+    <li>MoE: memory scales with total parameters, compute with active parameters; efficiency needs big batches.</li>
+    <li>Use the smallest model-parallel group that fits with good KV room, then add replicas.</li>
+  </ul>
+</div>
+
+<div class="quiz-block">
+  <h3>Check yourself</h3>
+  <div class="quiz" data-answer="2">
+    <div class="q">1. Which strategy reduces per-token decode latency for a single request?</div>
+    <div class="opts"><button>Data parallelism</button><button>Pipeline parallelism</button><button>Tensor parallelism</button><button>Adding replicas</button></div>
+    <div class="explain">Each GPU reads only 1/N of the weights every step, so steps get shorter. PP still runs layers one after another.</div>
+  </div>
+  <div class="quiz" data-answer="0">
+    <div class="q">2. Why is pipeline parallelism preferred across nodes over tensor parallelism?</div>
+    <div class="opts"><button>It only sends activations between stages, not an all-reduce on every layer</button><button>It uses less total memory</button><button>It has no bubbles</button><button>It speeds up each token</button></div>
+    <div class="explain">Inter-node links are ~10× slower than NVLink; PP's small, infrequent transfers tolerate that.</div>
+  </div>
+  <div class="quiz" data-answer="1">
+    <div class="q">3. An MoE model has 400B total and 20B active parameters. How much memory do the weights need in FP8?</div>
+    <div class="opts"><button>≈ 20 GB</button><button>≈ 400 GB</button><button>≈ 40 GB</button><button>≈ 800 GB</button></div>
+    <div class="explain">All experts must be resident: 400B × 1 byte. Active parameters set compute, not memory.</div>
+  </div>
+</div>
+
+<nav id="chapter-nav"></nav>
+</article></main>
+<script src="../assets/book.js"></script>
+<script>
+/* ---------------- FIG 12.1: parallelism modes ---------------- */
+(function () {
+  const CAP = {
+    dp: "<b>Data parallel:</b> each GPU holds the whole model and serves its own requests. No GPU-to-GPU traffic. Throughput ×4, latency unchanged, needs the model to fit on one GPU.",
+    tp: "<b>Tensor parallel:</b> every layer is sliced four ways; all GPUs work on the same token at the same time and combine results with an all-reduce (the pulsing links) after attention and after the MLP of every layer.",
+    pp: "<b>Pipeline parallel:</b> each GPU owns a quarter of the layers. Micro-batches flow left to right like an assembly line. The timeline below shows the bubbles at the start and end where stages wait.",
+    ep: "<b>Expert parallel:</b> the MoE layer's 8 experts are spread two per GPU. Each token goes to the GPUs holding its chosen experts (all-to-all), then the results come back.",
+  };
+  let mode = "dp";
+  const cap = document.getElementById("par-cap");
+  const par = Book.canvas(document.getElementById("par"), {
+    height: (w) => (w < 600 ? 360 : 320),
+    draw(ctx, w, h, t) {
+      const C = Book.colors();
+      const G = 4, gw = Math.min(170, (w - 50) / G - 12), gh = mode === "pp" ? 130 : 170, gy = 46;
+      const gx = (i) => 16 + i * ((w - 32) / G) + ((w - 32) / G - gw) / 2;
+      const L = 4; // layers drawn
+      for (let i = 0; i < G; i++) {
+        Book.box(ctx, gx(i), gy, gw, gh, 12, C.surface2, C.line2);
+        Book.text(ctx, "GPU " + i, gx(i) + gw / 2, gy - 12, { size: 12, weight: 700, align: "center" });
+      }
+      const ly = (l) => gy + 14 + l * ((gh - 28) / L);
+      const lh = (gh - 28) / L - 6;
+      if (mode === "dp") {
+        for (let i = 0; i < G; i++) for (let l = 0; l < L; l++) Book.box(ctx, gx(i) + 10, ly(l), gw - 20, lh, 6, Book.alpha(C.indigo, 0.25), C.indigo);
+        for (let i = 0; i < G; i++) {
+          const p = (t * 0.5 + i * 0.27) % 1;
+          ctx.beginPath(); ctx.arc(gx(i) + gw / 2, gy + gh - p * gh, 6, 0, 7); ctx.fillStyle = C.palette[i]; ctx.fill();
+          Book.text(ctx, "user " + "ABCD"[i], gx(i) + gw / 2, gy + gh + 18, { size: 11, color: C.palette[i], align: "center", weight: 650 });
+        }
+        Book.text(ctx, "full model × 4 · no communication", w / 2, h - 18, { size: 12, color: C.muted, align: "center", weight: 600 });
+      } else if (mode === "tp") {
+        const active = Math.floor(t * 1.2) % L;
+        for (let i = 0; i < G; i++) for (let l = 0; l < L; l++) {
+          Book.box(ctx, gx(i) + 10, ly(l), gw - 20, lh, 6, l === active ? Book.alpha(C.accent, 0.35) : Book.alpha(C.indigo, 0.12), l === active ? C.accent : C.line2);
+          Book.text(ctx, "L" + (L - l) + " slice " + (i + 1) + "/4", gx(i) + gw / 2, ly(l) + lh / 2, { size: 10.5, align: "center", color: C.ink2 });
+        }
+        const pulse = (t * 1.2) % 1;
+        for (let i = 0; i < G - 1; i++) {
+          const y = ly(active) + lh / 2;
+          Book.line(ctx, gx(i) + gw - 10, y, gx(i + 1) + 10, y, Book.alpha(C.accent, 0.3 + 0.7 * (1 - pulse)), 4);
+        }
+        Book.text(ctx, "all-reduce after every attention and MLP block (NVLink)", w / 2, h - 18, { size: 12, color: C.accent, align: "center", weight: 650 });
+      } else if (mode === "pp") {
+        for (let i = 0; i < G; i++) for (let l = 0; l < 2; l++) {
+          Book.box(ctx, gx(i) + 10, gy + 16 + l * 54, gw - 20, 44, 6, Book.alpha(C.teal, 0.2), C.teal);
+          Book.text(ctx, "layers " + (i * 20 + l * 10 + 1) + "–" + (i * 20 + l * 10 + 10), gx(i) + gw / 2, gy + 38 + l * 54, { size: 10.5, align: "center", color: C.ink2 });
+        }
+        // timeline with micro-batches
+        const M = 4, ty = gy + gh + 22, rowH = 14, cell = Math.min(36, (w - 90) / (M + G - 1));
+        const now = (t * 1.5) % (M + G + 2);
+        Book.text(ctx, "time →", w - 16, ty - 8, { size: 10.5, color: C.muted, align: "right" });
+        for (let s = 0; s < G; s++) {
+          Book.text(ctx, "GPU " + s, 16, ty + s * (rowH + 3) + rowH / 2, { size: 10, color: C.muted });
+          for (let tt = 0; tt < M + G - 1; tt++) {
+            const mb = tt - s;
+            const x = 70 + tt * cell;
+            const y = ty + s * (rowH + 3);
+            if (mb >= 0 && mb < M) { if (tt < now) Book.box(ctx, x, y, cell - 3, rowH, 3, C.palette[mb]); }
+            else if (tt < now) Book.box(ctx, x, y, cell - 3, rowH, 3, Book.alpha(C.red, 0.15), Book.alpha(C.red, 0.4));
+          }
+        }
+        for (let i = 0; i < G - 1; i++) { const p = (t * 1.5) % 1; Book.arrow(ctx, gx(i) + gw + 2, gy + gh / 2, gx(i + 1) - 2, gy + gh / 2, Book.alpha(C.teal, 0.4 + 0.6 * p), 2); }
+        Book.text(ctx, "red = bubble (stage idle)", w - 16, ty + G * (rowH + 3) + 10, { size: 10.5, color: C.red, align: "right" });
+      } else {
+        const ex = (e) => [gx(Math.floor(e / 2)) + 10 + (e % 2) * ((gw - 20) / 2 + 2), gy + 70];
+        const ew = (gw - 24) / 2;
+        for (let e = 0; e < 8; e++) { const [x, y] = ex(e); Book.box(ctx, x, y, ew, 70, 6, Book.alpha(C.palette[e % 6], 0.2), C.palette[e % 6]); Book.text(ctx, "E" + e, x + ew / 2, y + 35, { size: 12, weight: 700, align: "center", color: C.palette[e % 6] }); }
+        for (let i = 0; i < G; i++) Book.text(ctx, "attention (DP/TP)", gx(i) + gw / 2, gy + 30, { size: 10.5, align: "center", color: C.muted });
+        const rr = Book.rng(9);
+        for (let k = 0; k < 10; k++) {
+          const src = Math.floor(rr() * 4), dst = Math.floor(rr() * 8);
+          const p = (t * 0.7 + k / 10) % 1;
+          const sx = gx(src) + gw / 2, sy = gy + 40, [dx, dy] = ex(dst);
+          const x = Book.lerp(sx, dx + ew / 2, p), y = Book.lerp(sy, dy, p) - Math.sin(p * Math.PI) * 30;
+          ctx.beginPath(); ctx.arc(x, y, 4, 0, 7); ctx.fillStyle = C.palette[dst % 6]; ctx.fill();
+        }
+        Book.text(ctx, "all-to-all: tokens travel to the GPU that owns their expert", w / 2, h - 18, { size: 12, color: C.teal, align: "center", weight: 650 });
+      }
+    },
+  });
+  const set = (v) => { mode = v; cap.innerHTML = CAP[v]; };
+  set(Book.seg(document.getElementById("pp-mode"), set));
+})();
+
+/* ---------------- FIG 12.2: MoE router ---------------- */
+(function () {
+  let balanced = true, load = new Array(8).fill(0), toks = [], acc = 0;
+  const rand = Book.rng(21);
+  const pick = () => {
+    const w = balanced ? [1, 1, 1, 1, 1, 1, 1, 1] : [6, 4, 1, 0.5, 0.5, 0.4, 0.3, 0.3];
+    const choose = (excl) => { let s = 0; w.forEach((v, i) => { if (i !== excl) s += v; }); let r = rand() * s; for (let i = 0; i < 8; i++) { if (i === excl) continue; r -= w[i]; if (r <= 0) return i; } return 7; };
+    const a = choose(-1); return [a, choose(a)];
+  };
+  const moe = Book.canvas(document.getElementById("moe"), {
+    height: 280,
+    draw(ctx, w, h, t, dt) {
+      const C = Book.colors();
+      acc += dt;
+      if (acc > 0.35) { acc = 0; const e = pick(); toks.push({ e, b: t }); }
+      const rx = 90, ry = h / 2 - 40, ex = (i) => w * 0.35 + i * ((w * 0.62) / 8);
+      Book.box(ctx, rx - 40, ry, 80, 80, 12, Book.alpha(C.indigo, 0.18), C.indigo, 2);
+      Book.text(ctx, "router", rx, ry + 40, { size: 13, weight: 700, align: "center", color: C.indigo });
+      const ew = Math.min(44, (w * 0.62) / 8 - 8), ey = 40;
+      const maxL = Math.max(10, ...load);
+      for (let i = 0; i < 8; i++) {
+        Book.box(ctx, ex(i), ey, ew, 40, 8, Book.alpha(C.palette[i % 6], 0.2), C.palette[i % 6]);
+        Book.text(ctx, "E" + i, ex(i) + ew / 2, ey + 20, { size: 12, weight: 700, align: "center", color: C.palette[i % 6] });
+        const bh = (h - 130) * load[i] / maxL;
+        Book.box(ctx, ex(i) + 6, h - 30 - bh, ew - 12, bh, 4, C.palette[i % 6]);
+        Book.text(ctx, "" + load[i], ex(i) + ew / 2, h - 16, { size: 10.5, color: C.muted, align: "center", mono: true });
+      }
+      toks = toks.filter((k) => {
+        const age = t - k.b;
+        if (age < 0.6) { const x = Book.lerp(0, rx - 40, age / 0.6); ctx.beginPath(); ctx.arc(x, ry + 40, 6, 0, 7); ctx.fillStyle = C.ink2; ctx.fill(); return true; }
+        if (age < 1.4) {
+          const p = (age - 0.6) / 0.8;
+          k.e.forEach((e) => { const x = Book.lerp(rx + 40, ex(e) + ew / 2, p), y = Book.lerp(ry + 40, ey + 40, p); ctx.beginPath(); ctx.arc(x, y, 5, 0, 7); ctx.fillStyle = C.palette[e % 6]; ctx.fill(); });
+          return true;
+        }
+        k.e.forEach((e) => load[e]++);
+        if (load.reduce((a, b) => a + b, 0) > 400) load = load.map(() => 0);
+        return false;
+      });
+      Book.text(ctx, "tokens →", 10, ry + 64, { size: 10.5, color: C.muted });
+      const tot = load.reduce((a, b) => a + b, 0), mx = Math.max(...load);
+      Book.text(ctx, "hottest expert load vs. average: " + (tot ? (mx / (tot / 8)).toFixed(2) : "–") + "×", w - 16, h - 2 - 0, { size: 11.5, weight: 700, align: "right", color: balanced ? C.green : C.red, base: "bottom" });
+    },
+  });
+  Book.seg(document.getElementById("moe-bal"), (v) => { balanced = v === "1"; load = load.map(() => 0); });
+})();
+
+/* ---------------- FIG 12.3: fit planner ---------------- */
+(function () {
+  let P = 70, G = 80, B = 2;
+  const out = document.getElementById("fit-out");
+  function render() {
+    const weights = P * B;
+    out.innerHTML = '<div class="table-wrap" style="margin:0"><table><tr><th>GPUs (TP)</th><th>Weights / GPU</th><th>KV room / GPU</th><th>Verdict</th></tr>' +
+      [1, 2, 4, 8, 16].map((n) => {
+        const per = weights / n, room = G * 0.9 - per;
+        const ok = room > G * 0.15, tight = room > 0;
+        return "<tr><td class='num'>" + n + (n > 8 ? " (2 nodes, add PP)" : "") + "</td><td class='num'>" + per.toFixed(1) + " GB</td><td class='num'>" + (tight ? room.toFixed(1) + " GB" : "—") + "</td><td style='color:" + (ok ? "var(--green)" : tight ? "var(--amber)" : "var(--red)") + ";font-weight:650'>" + (ok ? "fits ✓" : tight ? "tight: little KV room" : "doesn't fit ✗") + "</td></tr>";
+      }).join("") + "</table></div>";
+  }
+  document.getElementById("fit-m").addEventListener("change", (e) => { P = +e.target.value; render(); });
+  document.getElementById("fit-g").addEventListener("change", (e) => { G = +e.target.value; render(); });
+  Book.seg(document.getElementById("fit-p"), (v) => { B = +v; render(); });
+  render();
+})();
+</script>
+</body>
+</html>

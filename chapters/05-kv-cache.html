@@ -1,0 +1,292 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>The KV Cache — The Inference Engineer</title>
+<script>try{var t=localStorage.getItem('ieb-theme');if(t==='light'||t==='dark')document.documentElement.dataset.theme=t}catch(e){}</script>
+<link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=EB+Garamond:ital,wght@0,400;0,500;0,600;0,700;1,400;1,500;1,600&family=Inter:wght@400;500;600&family=IBM+Plex+Mono:wght@400;500;600&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="../assets/book.css">
+</head>
+<body data-root="../" data-chapter="5">
+<main class="main"><article class="content">
+
+<header class="chapter-hero">
+  <div class="bignum">05</div>
+  <div class="kicker">Chapter 5 · The Physics of Inference</div>
+  <h1>The KV Cache</h1>
+  <p class="lead">The most important data structure in LLM serving. It turns quadratic recomputation into linear work — and in exchange, it quietly eats your GPU memory and decides how many users you can serve.</p>
+  <div class="meta"><span>⏱ 20 min read</span><span>▶ 2 interactives</span></div>
+</header>
+
+<div class="objectives">
+  <h4>By the end of this chapter you will</h4>
+  <ul>
+    <li>Explain what the KV cache stores and why it is correct to reuse it.</li>
+    <li>Compute KV-cache size for any model, context length and batch size.</li>
+    <li>Understand why the KV cache — not compute — usually limits throughput.</li>
+    <li>Know the main techniques to shrink it: GQA, MLA, FP8 KV, windows, offloading.</li>
+  </ul>
+</div>
+
+<h2><span class="sec">5.1</span>The problem: re-reading the whole story</h2>
+<p>In Chapter 2's naïve loop, every decode step re-ran the model over the <em>entire</em> sequence. But look at what attention needs from earlier tokens: only their <b>keys (K)</b> and <b>values (V)</b>. And thanks to the causal mask, those never change once computed — token 5's key at layer 12 is the same whether we're generating token 6 or token 600.</p>
+<p>So: compute each token's K and V once, store them, and on each new step compute Q, K, V <em>only for the new token</em>. The new token's query attends over all cached keys, mixes the cached values, and we append the new K and V to the cache. That's the <b>KV cache</b>.</p>
+
+<div class="figure wide">
+  <div class="fig-head"><span class="label">FIG 5.1</span><span class="title">Without a cache vs. with a cache — K/V computations per step</span><span class="badge">animated</span></div>
+  <div class="stage"><canvas id="kv"></canvas></div>
+  <div class="controls">
+    <button class="btn" id="kv-toggle">⏸ Pause</button>
+    <button class="btn" id="kv-restart">↺ Restart</button>
+    <div class="legend"><span><i style="background:var(--accent)"></i>computed this step</span><span><i style="background:var(--teal)"></i>read from cache</span></div>
+  </div>
+  <div class="caption"><b>Each row is one decode step; each column is a token position.</b> Without a cache, step <i>n</i> recomputes K/V for all <i>n</i> tokens (the blue triangle: total work grows as n²/2). With a cache, each step computes just one new column and reads the rest — total work grows linearly.</div>
+</div>
+
+<p>In code, Hugging Face exposes the cache as <code>past_key_values</code>. Notice that after prefill we feed the model a <b>single token</b> per step:</p>
+<pre data-title="python · decode_with_cache.py"><code class="py">
+import torch
+from transformers import AutoTokenizer, AutoModelForCausalLM
+
+mid = "Qwen/Qwen2.5-0.5B-Instruct"
+tok = AutoTokenizer.from_pretrained(mid)
+model = AutoModelForCausalLM.from_pretrained(mid, torch_dtype=torch.bfloat16)
+
+ids = tok("The cat sat on the", return_tensors="pt").input_ids
+with torch.no_grad():
+    out = model(ids, use_cache=True)              # PREFILL: whole prompt, builds the cache
+past = out.past_key_values
+next_id = out.logits[0, -1].argmax().view(1, 1)
+generated = [next_id.item()]
+
+for _ in range(20):
+    with torch.no_grad():
+        out = model(next_id, past_key_values=past, use_cache=True)   # DECODE: one token in
+    past = out.past_key_values                     # cache grew by exactly one position
+    next_id = out.logits[0, -1].argmax().view(1, 1)
+    generated.append(next_id.item())
+print(tok.decode(generated))
+</code></pre>
+
+<p>And here is the core idea stripped to one attention head in numpy:</p>
+<pre data-title="python · toy_kv_cache.py"><code class="py">
+import numpy as np
+
+class KVCache:
+    def __init__(self, d_head):
+        self.K = np.zeros((0, d_head))
+        self.V = np.zeros((0, d_head))
+
+    def step(self, x, Wq, Wk, Wv):
+        q, k, v = x @ Wq, x @ Wk, x @ Wv            # projections for the NEW token only
+        self.K = np.vstack([self.K, k])             # append — never recompute the past
+        self.V = np.vstack([self.V, v])
+        scores = self.K @ q / np.sqrt(len(q))       # new query vs. every cached key
+        w = np.exp(scores - scores.max()); w /= w.sum()
+        return w @ self.V                           # attention output for the new token
+</code></pre>
+
+<h2><span class="sec">5.2</span>How big is it?</h2>
+<p>For every token, every layer stores one K vector and one V vector for each <b>KV head</b>:</p>
+<div class="formula">KV bytes = <span class="v">2</span> × layers × kv_heads × head_dim × bytes_per_elem × <span class="v">tokens</span> × <span class="v">batch</span><small>The leading 2 is for K and V. "tokens" is the current length (prompt + generated so far).</small></div>
+<p>Worked example, <b>Llama-3-8B</b> (32 layers, 8 KV heads, head_dim 128, BF16):</p>
+<div class="formula">2 × 32 × 8 × 128 × 2 bytes = <span class="v">131,072 bytes ≈ 0.13 MB per token</span><small>An 8,192-token conversation ≈ 1.07 GB. Thirty such users ≈ 32 GB — twice the model's own weights.</small></div>
+<p>Explore it for different models and workloads. The bar shows GPU memory: weights, KV cache, and what's left.</p>
+
+<div class="figure wide">
+  <div class="fig-head"><span class="label">FIG 5.2</span><span class="title">KV-cache memory calculator</span><span class="badge">interactive</span></div>
+  <div class="controls" style="border-top:0;border-bottom:1px solid var(--line)">
+    <select id="kc-model">
+      <option value="l2">Llama-2-7B (MHA, 32 KV heads)</option>
+      <option value="l8" selected>Llama-3-8B (GQA, 8 KV heads)</option>
+      <option value="l70">Llama-3-70B (GQA, 8 KV heads)</option>
+      <option value="ds">DeepSeek-V3 671B (MLA)</option>
+    </select>
+    <select id="kc-gpu">
+      <option value="24">1× L4 (24 GB)</option>
+      <option value="80" selected>1× H100 (80 GB)</option>
+      <option value="141">1× H200 (141 GB)</option>
+      <option value="320">4× H100 (320 GB)</option>
+      <option value="640">8× H100 (640 GB)</option>
+      <option value="1128">8× H200 (1128 GB)</option>
+    </select>
+    <span style="font-size:13px">Weights</span><div class="seg" id="kc-w"><button data-v="2" class="on">BF16</button><button data-v="1">FP8</button><button data-v="0.5">INT4</button></div>
+    <span style="font-size:13px">KV</span><div class="seg" id="kc-kv"><button data-v="2" class="on">BF16</button><button data-v="1">FP8</button></div>
+  </div>
+  <div class="controls" style="border-top:0;border-bottom:1px solid var(--line)">
+    <div class="slider"><div class="row"><span>Context length (tokens)</span><b id="kc-s-v"></b></div><input type="range" id="kc-s" min="9" max="17" step="0.25" value="13"></div>
+    <div class="slider"><div class="row"><span>Concurrent sequences (batch)</span><b id="kc-b-v"></b></div><input type="range" id="kc-b" min="1" max="256" step="1" value="16"></div>
+  </div>
+  <div class="stage" style="padding:20px 18px 10px">
+    <div id="kc-bar" style="display:flex;height:42px;border-radius:12px;overflow:hidden;background:var(--bg-2);border:1px solid var(--line);position:relative"></div>
+    <div class="legend" style="margin-top:10px"><span><i style="background:var(--indigo)"></i>weights</span><span><i style="background:var(--accent)"></i>KV cache</span><span><i style="background:var(--line-2)"></i>free</span><span><i style="background:var(--red)"></i>doesn't fit!</span></div>
+    <p id="kc-formula" class="formula" style="margin:14px 0 6px;font-size:13px"></p>
+  </div>
+  <div class="readout" id="kc-read"></div>
+</div>
+
+<div class="callout example">
+  <div class="tag">● Real world</div>
+  <p><b>Long context is expensive in memory, not just compute.</b> Llama-3-70B uses 2 × 80 × 8 × 128 × 2 B ≈ 0.33 MB per token. A single 128k-token conversation needs ≈ 43 GB of KV cache — more than half an H100. This is why providers often price long-context requests higher, and why "supports 1M context" and "serves 1M context cheaply to many users" are very different claims.</p>
+</div>
+
+<h2><span class="sec">5.3</span>Why the KV cache rules throughput</h2>
+<p>From Chapter 4: bigger batches = more throughput, almost free, as long as we're memory-bound. But every sequence in the batch needs its own KV cache. So the real question is:</p>
+<div class="formula">max batch ≈ <span class="v">(GPU memory − weights − overhead) ÷ KV bytes per sequence</span><small>Halve the KV size per token and you can roughly double concurrent users — and throughput.</small></div>
+<p>There's a second, sneakier effect. During decode, attention must <em>read</em> every cached K and V for every sequence, every step. At long contexts that traffic can exceed the weight traffic:</p>
+<div class="table-wrap"><table>
+  <tr><th>Llama-3-8B, batch 64, per decode step</th><th>Bytes read</th></tr>
+  <tr><td>Weights (BF16)</td><td class="num">≈ 16 GB</td></tr>
+  <tr><td>KV cache at 1k tokens each</td><td class="num">64 × 1k × 0.13 MB ≈ 8.6 GB</td></tr>
+  <tr><td>KV cache at 8k tokens each</td><td class="num">64 × 8k × 0.13 MB ≈ 69 GB</td></tr>
+</table></div>
+<p>At 8k context, the step is dominated by KV reads — and those, unlike weights, are <em>not</em> shared across the batch. Each sequence reads its own. So batching helps less at long contexts, and shrinking the KV cache becomes the main lever.</p>
+
+<div class="callout insight">
+  <div class="tag">★ Key idea</div>
+  <p>Weights are read once per step and shared by the whole batch. KV cache is read once per step <em>per sequence</em>. Short prompts → weight-bound → batch more. Long contexts → KV-bound → shrink or share the KV cache.</p>
+</div>
+
+<h2><span class="sec">5.4</span>Shrinking the KV cache</h2>
+<div class="table-wrap"><table>
+  <tr><th>Technique</th><th>Idea</th><th>Typical saving</th><th>Chapter</th></tr>
+  <tr><td><b>GQA / MQA</b></td><td>Several query heads share one K/V head (model architecture choice).</td><td class="num">4–8× vs MHA</td><td>10</td></tr>
+  <tr><td><b>MLA</b></td><td>Store a compressed latent vector; reconstruct K/V on the fly (DeepSeek).</td><td class="num">big; ≈ 70 KB/token for a 671B model</td><td>10</td></tr>
+  <tr><td><b>FP8 / INT4 KV</b></td><td>Quantize cached K and V.</td><td class="num">2–4×</td><td>9</td></tr>
+  <tr><td><b>Paging</b></td><td>Allocate in small blocks, no wasted reservations.</td><td class="num">recovers 60–80% waste</td><td>8</td></tr>
+  <tr><td><b>Prefix sharing</b></td><td>Requests with the same prefix share the same cache blocks.</td><td class="num">workload-dependent</td><td>8</td></tr>
+  <tr><td><b>Sliding window</b></td><td>Only attend to the last W tokens in some layers.</td><td class="num">caps per-layer size at W</td><td>10</td></tr>
+  <tr><td><b>Eviction / compression</b></td><td>Drop or merge "unimportant" tokens (e.g. H2O, StreamingLLM).</td><td class="num">lossy, use with care</td><td>—</td></tr>
+  <tr><td><b>Offloading</b></td><td>Spill cold KV to CPU RAM or SSD, reload on demand (e.g. LMCache).</td><td class="num">capacity ↑, latency cost</td><td>14</td></tr>
+</table></div>
+
+<div class="callout warn">
+  <div class="tag">▲ Watch out</div>
+  <p>Memory calculations always need headroom. Activations, CUDA graphs, the sampler, and fragmentation all take space. Engines like vLLM ask for a <code>gpu_memory_utilization</code> fraction (default 0.9) and pre-allocate the KV pool from what's left after loading weights and profiling a forward pass.</p>
+</div>
+
+<div class="takeaways">
+  <h3>Key takeaways</h3>
+  <ul>
+    <li>The KV cache stores each token's keys and values at every layer, so decode only processes the new token.</li>
+    <li>Size = 2 × layers × kv_heads × head_dim × bytes × tokens × batch. Llama-3-8B: ≈ 0.13 MB/token.</li>
+    <li>Free GPU memory ÷ per-sequence KV ≈ max concurrent sequences ≈ your throughput ceiling.</li>
+    <li>At long contexts, per-sequence KV reads dominate decode time and batching helps less.</li>
+    <li>GQA/MLA, FP8 KV, paging and prefix sharing are the main ways to fit more users.</li>
+  </ul>
+</div>
+
+<div class="quiz-block">
+  <h3>Check yourself</h3>
+  <div class="quiz" data-answer="1">
+    <div class="q">1. A model has 40 layers, 8 KV heads, head_dim 128, BF16 KV. How much KV cache does one token need?</div>
+    <div class="opts"><button>40 KB</button><button>≈ 164 KB</button><button>≈ 1.3 MB</button><button>8 KB</button></div>
+    <div class="explain">2 × 40 × 8 × 128 × 2 bytes = 163,840 bytes ≈ 164 KB.</div>
+  </div>
+  <div class="quiz" data-answer="2">
+    <div class="q">2. Switching the KV cache from BF16 to FP8 (same weights) mainly lets you…</div>
+    <div class="opts"><button>Use a bigger vocabulary</button><button>Speed up prefill</button><button>Fit about twice as many tokens/sequences in memory</button><button>Skip the softmax</button></div>
+    <div class="explain">Half the bytes per cached element → about twice the capacity (and half the KV read traffic per step).</div>
+  </div>
+  <div class="quiz" data-answer="0">
+    <div class="q">3. Why does batching help less for very long contexts?</div>
+    <div class="opts"><button>Each sequence reads its own KV cache every step, and that traffic isn't shared</button><button>Long contexts disable the KV cache</button><button>GPUs can't batch long sequences</button><button>Softmax becomes compute-bound</button></div>
+    <div class="explain">Weight reads amortize over the batch; KV reads scale with batch × context. At long context, KV dominates.</div>
+  </div>
+</div>
+
+<nav id="chapter-nav"></nav>
+</article></main>
+<script src="../assets/book.js"></script>
+<script>
+/* ---------------- FIG 5.1: with vs without cache ---------------- */
+(function () {
+  const TOK = ["The", "cat", "sat", "on", "the", "mat", "and", "then", "it", "fell", "fast", "asleep"];
+  const N = TOK.length, PER = 0.7;
+  const kv = Book.canvas(document.getElementById("kv"), {
+    height: (w) => (w < 640 ? 700 : 430),
+    draw(ctx, w, h, T) {
+      const C = Book.colors();
+      const narrow = w < 640;
+      const cyc = N * PER + 2, t = T % cyc;
+      const step = Math.min(Math.floor(t / PER), N - 1);   // current row
+      const frac = Book.clamp((t - step * PER) / PER, 0, 1);
+      const panels = narrow ? [[0, 0, w, h / 2], [0, h / 2, w, h / 2]] : [[0, 0, w / 2, h], [w / 2, 0, w / 2, h]];
+      [false, true].forEach((cached, pi) => {
+        const [px, py, pw, ph] = panels[pi];
+        const title = cached ? "With KV cache" : "Without cache (recompute)";
+        Book.text(ctx, title, px + 16, py + 20, { weight: 700, size: 15, serif: true, color: cached ? C.teal : C.accent });
+        const gx = px + 52, gy = py + 52, gw = pw - 70, gh = ph - 100;
+        const cs = Math.min(gw / N, gh / N);
+        // column labels
+        TOK.forEach((s, j) => Book.text(ctx, cs < 30 ? s.slice(0, 3) : s, gx + j * cs + cs / 2, gy - 9, { size: Math.min(10.5, cs * 0.4), color: C.muted, align: "center", mono: true }));
+        let work = 0;
+        for (let r = 0; r <= step; r++) {
+          Book.text(ctx, "step " + (r + 1), gx - 6, gy + r * cs + cs / 2, { size: 9.5, color: C.muted, align: "right" });
+          for (let c = 0; c <= r; c++) {
+            const isNew = c === r;
+            const compute = !cached || isNew;
+            let a = 1;
+            if (r === step) a = Book.clamp(frac * 3 - (cached ? 0 : c * 0.12), 0, 1);
+            const col = compute ? C.accent : C.teal;
+            ctx.globalAlpha = (r === step ? 1 : 0.55) * a;
+            Book.box(ctx, gx + c * cs + 1.5, gy + r * cs + 1.5, cs - 3, cs - 3, 3, compute ? col : Book.alpha(col, 0.55));
+            ctx.globalAlpha = 1;
+            if (compute) work++;
+          }
+        }
+        const lbl = cached ? "K/V computations: " + work + "  (= n)" : "K/V computations: " + work + "  (≈ n²/2)";
+        Book.text(ctx, lbl, px + 16, py + ph - 22, { size: 13, weight: 700, mono: true, color: cached ? C.teal : C.accent });
+      });
+      if (!narrow) Book.line(ctx, w / 2, 16, w / 2, h - 16, C.line, 1);
+    },
+  });
+  const tg = document.getElementById("kv-toggle");
+  tg.onclick = () => { kv.toggle(); tg.textContent = kv.playing ? "⏸ Pause" : "▶ Play"; };
+  document.getElementById("kv-restart").onclick = () => { kv.t = 0; kv.play(); tg.textContent = "⏸ Pause"; };
+})();
+
+/* ---------------- FIG 5.2: KV calculator ---------------- */
+(function () {
+  const M = {
+    l2: { n: "Llama-2-7B", L: 32, kv: 32, hd: 128, P: 6.74e9 },
+    l8: { n: "Llama-3-8B", L: 32, kv: 8, hd: 128, P: 8.03e9 },
+    l70: { n: "Llama-3-70B", L: 80, kv: 8, hd: 128, P: 70.6e9 },
+    ds: { n: "DeepSeek-V3", L: 61, kv: 1, hd: 576, P: 671e9, mla: true },
+  };
+  let model = "l8", gpuGB = 80, wB = 2, kvB = 2, S = 8192, B = 16;
+  const bar = document.getElementById("kc-bar"), rd = document.getElementById("kc-read"), fm = document.getElementById("kc-formula");
+  function render() {
+    const m = M[model];
+    const perTok = (m.mla ? 1 : 2) * m.L * m.kv * m.hd * kvB;
+    const perSeq = perTok * S, kvTot = perSeq * B, weights = m.P * wB;
+    const cap = gpuGB * 1e9, usable = cap * 0.9;
+    const free = Math.max(0, usable - weights);
+    const maxSeq = Math.floor(free / perSeq);
+    const used = weights + kvTot;
+    const scale = Math.max(cap, used);
+    const seg = (v, col, label) => v > 0 ? '<div style="width:' + (v / scale * 100) + '%;background:' + col + ';display:flex;align-items:center;justify-content:center;color:#fff;font-size:12px;font-weight:650;white-space:nowrap;overflow:hidden;transition:width .4s">' + label + "</div>" : "";
+    const over = used > usable;
+    bar.innerHTML = seg(Math.min(weights, scale), "var(--indigo)", "weights " + Book.bytes(weights)) +
+      seg(Math.min(kvTot, Math.max(0, usable - weights)), "var(--accent)", "KV " + Book.bytes(kvTot)) +
+      (over ? seg(used - Math.max(usable, weights), "var(--red)", "overflow") : seg(usable - used, "var(--line-2)", "")) +
+      '<div style="position:absolute;left:' + (usable / scale * 100) + '%;top:0;bottom:0;border-left:2px dashed var(--ink)" title="90% utilization line"></div>';
+    fm.innerHTML = (m.mla ? "MLA: 1 latent × " : "2 × ") + m.L + " layers × " + (m.mla ? "" : m.kv + " kv_heads × ") + m.hd + " dims × " + kvB + " B = <span class='v'>" + Book.bytes(perTok) + "/token</span> → × " + S.toLocaleString() + " tokens × " + B + " seqs = <span class='v'>" + Book.bytes(kvTot) + "</span>";
+    rd.innerHTML = [
+      ["KV per token", Book.bytes(perTok)], ["KV per sequence", Book.bytes(perSeq)], ["KV total", Book.bytes(kvTot)],
+      ["Weights", Book.bytes(weights)], ["Max sequences that fit", weights > usable ? "<span style='color:var(--red)'>model doesn't fit</span>" : maxSeq.toLocaleString()],
+      ["Status", over ? "<span style='color:var(--red)'>OOM ✗</span>" : "<span style='color:var(--green)'>fits ✓</span>"],
+    ].map(([k, v]) => '<div class="stat"><div class="k">' + k + '</div><div class="v">' + v + "</div></div>").join("");
+  }
+  document.getElementById("kc-model").addEventListener("change", (e) => { model = e.target.value; render(); });
+  document.getElementById("kc-gpu").addEventListener("change", (e) => { gpuGB = +e.target.value; render(); });
+  Book.seg(document.getElementById("kc-w"), (v) => { wB = +v; render(); });
+  Book.seg(document.getElementById("kc-kv"), (v) => { kvB = +v; render(); });
+  Book.slider("kc-s", "kc-s-v", (v) => Math.round(Math.pow(2, v)).toLocaleString(), (v) => { S = Math.round(Math.pow(2, v)); render(); });
+  Book.slider("kc-b", "kc-b-v", (v) => v, (v) => { B = v; render(); });
+})();
+</script>
+</body>
+</html>

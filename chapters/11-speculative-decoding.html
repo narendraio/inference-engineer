@@ -1,0 +1,304 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Speculative Decoding — The Inference Engineer</title>
+<script>try{var t=localStorage.getItem('ieb-theme');if(t==='light'||t==='dark')document.documentElement.dataset.theme=t}catch(e){}</script>
+<link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=EB+Garamond:ital,wght@0,400;0,500;0,600;0,700;1,400;1,500;1,600&family=Inter:wght@400;500;600&family=IBM+Plex+Mono:wght@400;500;600&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="../assets/book.css">
+</head>
+<body data-root="../" data-chapter="11">
+<main class="main"><article class="content">
+
+<header class="chapter-hero">
+  <div class="bignum">11</div>
+  <div class="kicker">Chapter 11 · Engine Techniques</div>
+  <h1>Speculative Decoding</h1>
+  <p class="lead">Decode is sequential, and each step wastes most of the GPU's compute. What if a cheap model guessed the next few tokens, and the big model checked all the guesses in a single pass? You'd get several tokens for the price of one — with exactly the same output distribution.</p>
+  <div class="meta"><span>⏱ 20 min read</span><span>▶ 2 interactives</span></div>
+</header>
+
+<div class="objectives">
+  <h4>By the end of this chapter you will</h4>
+  <ul>
+    <li>Explain why verifying k tokens costs about the same as generating one.</li>
+    <li>Walk through draft → verify → accept/reject, including why it's <b>lossless</b>.</li>
+    <li>Compute expected speedup from acceptance rate, draft length and draft cost.</li>
+    <li>Know the draft options (small model, n-gram, Medusa, EAGLE, MTP) and when speculation hurts.</li>
+  </ul>
+</div>
+
+<h2><span class="sec">11.1</span>The insight</h2>
+<p>From Chapter 4: a decode step at batch 1 is memory-bound — reading the weights takes ~5 ms, the math ~0.02 ms. Processing 5 tokens in that step instead of 1 costs nearly the same 5 ms. This is exactly what prefill exploits. The problem is that during decode we don't <em>have</em> the next 5 tokens yet.</p>
+<p><b>Speculative decoding</b> (Leviathan et al. and Chen et al., 2023) solves this by <em>guessing</em>. A small, fast <b>draft</b> model proposes k tokens. The big <b>target</b> model then runs one forward pass over all k positions at once — like a mini-prefill — and checks which guesses it agrees with. Correct guesses are kept; at the first wrong one, the target's own choice is used instead. Every iteration produces at least one token, and often several.</p>
+
+<div class="callout analogy">
+  <div class="tag">◆ Analogy</div>
+  <p>A senior engineer (target) reviewing a junior's (draft) pull request. Reading five lines takes the senior about as long as reading one, so the junior writes ahead. The senior approves lines until the first mistake, rewrites that line, and the junior continues from there. If the junior is usually right, the team ships far faster than the senior typing alone — and the final code is exactly what the senior would have written.</p>
+</div>
+
+<div class="figure wide">
+  <div class="fig-head"><span class="label">FIG 11.1</span><span class="title">Draft, verify, accept — writing a function</span><span class="badge">animated</span></div>
+  <div class="controls" style="border-top:0;border-bottom:1px solid var(--line)">
+    <div class="slider"><div class="row"><span>Acceptance rate α</span><b id="sd-a-v"></b></div><input type="range" id="sd-a" min="0.3" max="0.95" step="0.05" value="0.75"></div>
+    <div class="slider"><div class="row"><span>Draft length k</span><b id="sd-k-v"></b></div><input type="range" id="sd-k" min="1" max="6" step="1" value="4"></div>
+    <button class="btn" id="sd-restart">↺ Restart</button>
+  </div>
+  <div class="stage"><canvas id="sd"></canvas></div>
+  <div class="readout" id="sd-read"></div>
+  <div class="caption"><b>Ghost chips</b> are draft guesses; the target then checks them all in one pass. <b style="color:var(--green)">Green</b> = accepted, <b style="color:var(--red)">red</b> = first rejection (replaced by the target's token, blue), anything after it is discarded. If every guess is accepted, the target's pass also yields one bonus token. The time bars compare against plain decoding (one target pass per token), assuming a draft step costs 10% of a target pass.</div>
+</div>
+
+<h2><span class="sec">11.2</span>Why it's lossless</h2>
+<p>With greedy decoding the rule is simple: accept a draft token if it equals the target's argmax at that position. With sampling, a <b>modified rejection sampling</b> rule guarantees that the final tokens follow the target's distribution <em>exactly</em>:</p>
+<div class="formula">accept draft token x with probability <span class="v">min(1, p(x) / q(x))</span><small>p = target's probability, q = draft's probability. On rejection, sample from the leftover distribution norm(max(0, p − q)).</small></div>
+<p>If the draft is over-confident about x, it's sometimes rejected; if the target likes x at least as much as the draft, it's always kept. The maths works out so the output is indistinguishable from sampling the target alone. <b>Speculative decoding changes speed, never quality.</b></p>
+
+<pre data-title="python · greedy speculative decoding, the whole algorithm"><code class="py">
+def speculative_generate(target, draft, ids, k=4, max_new=128):
+    """target(ids) / draft(ids) return next-token logits for EVERY position: [len, vocab]."""
+    produced = 0
+    while produced < max_new:
+        # 1) draft proposes k tokens, one cheap step at a time
+        guess = list(ids)
+        for _ in range(k):
+            guess.append(int(draft(guess)[-1].argmax()))
+        proposal = guess[len(ids):]
+
+        # 2) target scores all k+1 positions in ONE forward pass
+        logits = target(guess)                       # memory-bound: ~cost of 1 token
+        preds = logits[len(ids) - 1:].argmax(-1)     # target's choice at each position
+
+        # 3) accept the longest matching prefix, then take the target's own token
+        n_ok = 0
+        while n_ok < k and proposal[n_ok] == int(preds[n_ok]):
+            n_ok += 1
+        new = proposal[:n_ok] + [int(preds[n_ok])]   # correction, or bonus if all accepted
+        ids = ids + new
+        produced += len(new)
+    return ids
+# (Real engines reuse KV caches for both models and roll back rejected positions.)
+</code></pre>
+
+<h2><span class="sec">11.3</span>How much faster?</h2>
+<p>If each draft token is accepted independently with probability α, the expected number of tokens produced per target pass is:</p>
+<div class="formula">E[tokens per iteration] = <span class="v">(1 − α<sup>k+1</sup>) ÷ (1 − α)</span><small>With α = 0.8 and k = 4: ≈ 3.4 tokens per target pass. Divide by the iteration's cost (1 target pass + k draft steps) for the speedup.</small></div>
+
+<div class="figure">
+  <div class="fig-head"><span class="label">FIG 11.2</span><span class="title">Expected speedup vs. draft length</span><span class="badge">interactive</span></div>
+  <div class="controls" style="border-top:0;border-bottom:1px solid var(--line)">
+    <div class="slider"><div class="row"><span>Acceptance α</span><b id="su-a-v"></b></div><input type="range" id="su-a" min="0.1" max="0.95" step="0.05" value="0.8"></div>
+    <div class="slider"><div class="row"><span>Draft cost c (vs target)</span><b id="su-c-v"></b></div><input type="range" id="su-c" min="0" max="0.4" step="0.01" value="0.05"></div>
+  </div>
+  <div class="stage"><canvas id="su"></canvas></div>
+  <div class="caption"><b>Speedup = E[tokens] ÷ (1 + k·c).</b> Longer drafts help when α is high and drafting is cheap; with a low α or expensive drafter, the optimum k is small and gains shrink. An n-gram drafter has c ≈ 0; a 1B draft for a 70B target is roughly c ≈ 0.03–0.1. (Simplified model: assumes verification of k+1 tokens costs one decode step, i.e. we're memory-bound.)</div>
+</div>
+
+<h2><span class="sec">11.4</span>Where do drafts come from?</h2>
+<div class="table-wrap"><table>
+  <tr><th>Drafter</th><th>How it works</th><th>Pros / cons</th></tr>
+  <tr><td><b>Small draft model</b></td><td>A smaller model from the same family (shared tokenizer), e.g. 1B drafting for 70B.</td><td>Easy; extra memory and its own KV cache to manage.</td></tr>
+  <tr><td><b>N-gram / prompt lookup</b></td><td>Find the last few tokens earlier in the prompt and propose what followed them.</td><td>Free (c ≈ 0); great when output copies input (editing, RAG, code).</td></tr>
+  <tr><td><b>Medusa heads</b></td><td>Extra lightweight heads on the target predict tokens +2, +3, …</td><td>No separate model; needs fine-tuning the heads.</td></tr>
+  <tr><td><b>EAGLE (1/2/3)</b></td><td>A tiny autoregressive head over the target's hidden features drafts a <em>tree</em> of candidates.</td><td>High acceptance; among the strongest practical methods.</td></tr>
+  <tr><td><b>MTP modules</b></td><td>Models trained with multi-token prediction (e.g. DeepSeek-V3) reuse those modules as drafters.</td><td>Built-in; very high acceptance for the first extra token.</td></tr>
+</table></div>
+<p>Advanced versions verify a <b>tree</b> of candidate continuations in one pass using a special attention mask, raising the expected accepted length further.</p>
+
+<h2><span class="sec">11.5</span>When it helps — and when it hurts</h2>
+<ul>
+  <li><b>Helps most:</b> small batches, latency-sensitive apps, predictable outputs (code, structured data, summaries quoting the source, low temperature).</li>
+  <li><b>Helps less:</b> creative writing at high temperature (low α), very short outputs.</li>
+  <li><b>Can hurt:</b> at <b>large batch sizes</b> the GPU is already near compute-bound; verifying k extra tokens per sequence consumes compute that was serving other users. Total throughput can drop. Engines often disable or shorten speculation as load rises.</li>
+</ul>
+
+<div class="callout example">
+  <div class="tag">● Real world</div>
+  <p>Code-editing features ("apply this change to the file") are a perfect fit: the output is mostly the original file with a few lines changed. A prompt-lookup drafter proposes long runs copied from the input that the target accepts wholesale, so edits stream several times faster than normal decoding. Several AI code editors have described exactly this kind of "speculative edits" approach.</p>
+</div>
+
+<pre data-title="python · speculative decoding in vLLM"><code class="py">
+from vllm import LLM
+
+# Draft-model speculation: a 1B model drafts for a 70B target
+llm = LLM(
+    model="meta-llama/Llama-3.1-70B-Instruct",
+    tensor_parallel_size=4,
+    speculative_config={"model": "meta-llama/Llama-3.2-1B-Instruct", "num_speculative_tokens": 5},
+)
+
+# Prompt-lookup (n-gram) speculation: no extra model at all
+llm = LLM(
+    model="meta-llama/Llama-3.1-8B-Instruct",
+    speculative_config={"method": "ngram", "num_speculative_tokens": 4, "prompt_lookup_max": 4},
+)
+# Option names evolve between versions; check your engine's docs. Measure acceptance rate in its metrics.
+</code></pre>
+
+<div class="takeaways">
+  <h3>Key takeaways</h3>
+  <ul>
+    <li>Memory-bound decode leaves compute idle; speculation spends it on verifying several guessed tokens per pass.</li>
+    <li>Draft k tokens → one target pass → keep the agreeing prefix + one target token. Always ≥ 1 token per iteration.</li>
+    <li>Rejection sampling makes it <b>exactly</b> lossless.</li>
+    <li>Expected tokens per pass = (1 − α<sup>k+1</sup>)/(1 − α); the payoff depends on α, k and draft cost.</li>
+    <li>Best at low batch and predictable outputs; can reduce throughput at high batch.</li>
+  </ul>
+</div>
+
+<div class="quiz-block">
+  <h3>Check yourself</h3>
+  <div class="quiz" data-answer="1">
+    <div class="q">1. Why can the target verify 5 draft tokens for about the cost of generating 1?</div>
+    <div class="opts"><button>It skips half the layers</button><button>Decode is memory-bound: the weights are read once either way, and the extra math is nearly free</button><button>It uses the draft model's weights</button><button>It runs on the CPU</button></div>
+    <div class="explain">Verification is a tiny prefill: k+1 tokens share one read of the weights.</div>
+  </div>
+  <div class="quiz" data-answer="3">
+    <div class="q">2. With α = 0.5 and k = 4, roughly how many tokens does each target pass yield?</div>
+    <div class="opts"><button>4</button><button>0.5</button><button>5</button><button>≈ 1.9</button></div>
+    <div class="explain">(1 − 0.5⁵)/(1 − 0.5) = 0.96875/0.5 ≈ 1.94.</div>
+  </div>
+  <div class="quiz" data-answer="0">
+    <div class="q">3. Your server runs at batch 256 and is compute-bound. What will speculative decoding likely do?</div>
+    <div class="opts"><button>Little or negative effect on total throughput</button><button>Triple throughput</button><button>Reduce output quality</button><button>Reduce KV-cache size</button></div>
+    <div class="explain">There's no idle compute to spend on verification; rejected drafts become pure waste.</div>
+  </div>
+</div>
+
+<nav id="chapter-nav"></nav>
+</article></main>
+<script src="../assets/book.js"></script>
+<script>
+/* ---------------- FIG 11.1: speculative decoding animation ---------------- */
+(function () {
+  const TRUTH = ["def", " fib", "(n", "):", " if", " n", " <", " 2", ":", " return", " n", " return", " fib", "(n", " -", " 1", ")", " +", " fib", "(n", " -", " 2", ")"];
+  const WRONG = [" =", " the", " x", " is", " for", ";", " >", " 0", "(", " yield", " 1", " print", " sum", "(x", " +", " 0", "]", " *", " map", "[", " //", " 3", ";"];
+  let alpha = 0.75, K = 4;
+  let S;
+  const rd = document.getElementById("sd-read");
+  function reset() { S = { pos: 0, phase: "draft", pt: 0, iter: null, out: [], passes: 0, drafts: 0, rand: Book.rng(3), log: [] }; newIter(); }
+  function newIter() {
+    if (S.pos >= TRUTH.length) { S.phase = "end"; S.pt = 0; return; }
+    const props = [], ok = [];
+    let rejected = -1;
+    for (let i = 0; i < K && S.pos + i < TRUTH.length; i++) {
+      const acc = rejected < 0 && S.rand() < alpha;
+      if (rejected < 0 && !acc) rejected = i;
+      props.push(rejected === i ? WRONG[(S.pos + i) % WRONG.length] : TRUTH[S.pos + i]);
+      ok.push(rejected < 0 || i < rejected ? true : i === rejected ? false : null);
+    }
+    S.iter = { props, ok, rejected };
+    S.phase = "draft"; S.pt = 0;
+  }
+  function commit() {
+    const it = S.iter;
+    const nOk = it.rejected < 0 ? it.props.length : it.rejected;
+    for (let i = 0; i < nOk; i++) S.out.push({ s: TRUTH[S.pos + i], kind: "acc" });
+    S.pos += nOk;
+    if (S.pos < TRUTH.length) { S.out.push({ s: TRUTH[S.pos], kind: it.rejected < 0 ? "bonus" : "fix" }); S.pos++; }
+    S.passes++; S.drafts += it.props.length;
+  }
+  reset();
+  const sd = Book.canvas(document.getElementById("sd"), {
+    height: (w) => (w < 600 ? 360 : 300),
+    draw(ctx, w, h, t, dt) {
+      const C = Book.colors();
+      S.pt += dt;
+      const it = S.iter;
+      if (S.phase === "draft" && S.pt > 0.28 * it.props.length + 0.2) { S.phase = "verify"; S.pt = 0; }
+      else if (S.phase === "verify" && S.pt > 1.3) { S.phase = "commit"; S.pt = 0; commit(); }
+      else if (S.phase === "commit" && S.pt > 0.5) newIter();
+      else if (S.phase === "end" && S.pt > 2.5) reset();
+      ctx.font = '500 13px "IBM Plex Mono", monospace';
+      // layout committed text with wrapping
+      let x = 16, y = 40;
+      const chip = (s, fill, stroke, col, a) => {
+        const tw = ctx.measureText(s).width + 10;
+        if (x + tw > w - 16) { x = 16; y += 30; }
+        ctx.globalAlpha = a == null ? 1 : a;
+        Book.box(ctx, x, y - 12, tw, 24, 5, fill, stroke, stroke ? 1.5 : 0);
+        Book.text(ctx, s, x + 5, y, { mono: true, size: 13, color: col, alpha: a });
+        ctx.globalAlpha = 1;
+        const cx = x; x += tw + 3; return cx;
+      };
+      Book.text(ctx, "Output (target-quality):", 16, 16, { size: 11.5, color: C.muted, weight: 600 });
+      S.out.forEach((o) => chip(o.s, o.kind === "acc" ? Book.alpha(C.green, 0.18) : o.kind === "fix" ? Book.alpha(C.accent, 0.25) : Book.alpha(C.indigo, 0.25), null, C.ink));
+      if (S.phase === "draft" || S.phase === "verify") {
+        const shown = S.phase === "draft" ? Math.min(it.props.length, Math.floor(S.pt / 0.28) + 1) : it.props.length;
+        for (let i = 0; i < shown; i++) {
+          let fill = Book.alpha(C.ink, 0.05), stroke = C.line2, col = C.ink2, a = 0.85;
+          if (S.phase === "verify" && S.pt > 0.7) {
+            const v = it.ok[i];
+            if (v === true) { fill = Book.alpha(C.green, 0.25); stroke = C.green; col = C.ink; a = 1; }
+            else if (v === false) { fill = Book.alpha(C.red, 0.2); stroke = C.red; col = C.red; a = 1; }
+            else { a = 0.3; }
+          }
+          ctx.setLineDash([3, 3]);
+          chip(it.props[i], fill, stroke, col, a);
+          ctx.setLineDash([]);
+        }
+      }
+      // model boxes
+      const by = h - 120;
+      const draftOn = S.phase === "draft", verOn = S.phase === "verify";
+      Book.box(ctx, 16, by, 150, 40, 10, draftOn ? Book.alpha(C.teal, 0.2) : C.surface2, draftOn ? C.teal : C.line2, draftOn ? 2 : 1);
+      Book.text(ctx, "Draft model (1B)", 91, by + 14, { size: 12, weight: 700, align: "center", color: draftOn ? C.teal : C.ink2 });
+      Book.text(ctx, draftOn ? "guessing…" : "idle", 91, by + 29, { size: 10.5, align: "center", color: C.muted });
+      Book.box(ctx, 180, by, 170, 40, 10, verOn ? Book.alpha(C.accent, 0.2) : C.surface2, verOn ? C.accent : C.line2, verOn ? 2 : 1);
+      Book.text(ctx, "Target model (70B)", 265, by + 14, { size: 12, weight: 700, align: "center", color: verOn ? C.accent : C.ink2 });
+      Book.text(ctx, verOn ? "verifying " + (it.props.length + 1) + " positions in 1 pass" : "idle", 265, by + 29, { size: 10.5, align: "center", color: C.muted });
+      if (verOn) { const p = Math.min(S.pt / 0.7, 1); Book.box(ctx, 182, by + 36, 166 * p, 3, 2, C.accent); }
+      // time comparison
+      const produced = S.out.length;
+      const cost = 0.1;
+      const specT = S.passes + S.drafts * cost, plainT = produced;
+      const tx = 16, ty = h - 58, tw = w - 32, maxT = TRUTH.length;
+      Book.text(ctx, "plain decoding: " + plainT + " target passes", tx, ty, { size: 11.5, color: C.muted });
+      Book.box(ctx, tx, ty + 8, tw, 8, 4, C.bg2); Book.box(ctx, tx, ty + 8, tw * plainT / maxT, 8, 4, C.muted);
+      Book.text(ctx, "speculative: " + S.passes + " passes + " + S.drafts + " cheap drafts = " + specT.toFixed(1) + " pass-equivalents", tx, ty + 30, { size: 11.5, color: C.accent, weight: 650 });
+      Book.box(ctx, tx, ty + 38, tw, 8, 4, C.bg2); Book.box(ctx, tx, ty + 38, tw * specT / maxT, 8, 4, C.accent);
+      rd.innerHTML = [["Tokens produced", produced + " / " + TRUTH.length], ["Target passes", S.passes], ["Tokens / pass", S.passes ? (produced / S.passes).toFixed(2) : "–"], ["Theory (1−α^(k+1))/(1−α)", ((1 - Math.pow(alpha, K + 1)) / (1 - alpha)).toFixed(2)], ["Speedup so far", specT ? (plainT / specT).toFixed(2) + "×" : "–"]]
+        .map(([k, v]) => '<div class="stat"><div class="k">' + k + '</div><div class="v">' + v + "</div></div>").join("");
+    },
+  });
+  Book.slider("sd-a", "sd-a-v", (v) => v.toFixed(2), (v) => (alpha = v));
+  Book.slider("sd-k", "sd-k-v", (v) => v, (v) => (K = v));
+  document.getElementById("sd-restart").onclick = () => { reset(); sd.play(); };
+})();
+
+/* ---------------- FIG 11.2: speedup curves ---------------- */
+(function () {
+  let a = 0.8, c = 0.05;
+  const su = Book.canvas(document.getElementById("su"), {
+    height: 280, animate: false,
+    draw(ctx, w, h) {
+      const C = Book.colors();
+      const L = 48, R = w - 16, T = 20, B = h - 40, KMAX = 10, YMAX = 5;
+      const X = (k) => L + (R - L) * (k - 1) / (KMAX - 1), Y = (s) => B - (B - T) * s / YMAX;
+      for (let s = 0; s <= YMAX; s++) { Book.line(ctx, L, Y(s), R, Y(s), C.line); Book.text(ctx, s + "×", L - 8, Y(s), { size: 10.5, color: C.muted, align: "right" }); }
+      for (let k = 1; k <= KMAX; k++) Book.text(ctx, "" + k, X(k), B + 14, { size: 10.5, color: C.muted, align: "center" });
+      Book.text(ctx, "draft length k", (L + R) / 2, h - 8, { size: 11, color: C.muted, align: "center" });
+      Book.line(ctx, L, Y(1), R, Y(1), C.ink2, 1, [4, 4]);
+      Book.text(ctx, "no gain", R, Y(1) - 8, { size: 10.5, color: C.ink2, align: "right" });
+      const sp = (k) => ((1 - Math.pow(a, k + 1)) / (1 - a)) / (1 + k * c);
+      const tp = (k) => (1 - Math.pow(a, k + 1)) / (1 - a);
+      // tokens/pass (dashed)
+      ctx.beginPath(); for (let k = 1; k <= KMAX; k += 0.05) { const p = [X(k), Y(Math.min(YMAX, tp(k)))]; k === 1 ? ctx.moveTo(...p) : ctx.lineTo(...p); }
+      ctx.strokeStyle = Book.alpha(C.teal, 0.7); ctx.setLineDash([5, 4]); ctx.lineWidth = 2; ctx.stroke(); ctx.setLineDash([]);
+      ctx.beginPath(); for (let k = 1; k <= KMAX; k += 0.05) { const p = [X(k), Y(Math.min(YMAX, sp(k)))]; k === 1 ? ctx.moveTo(...p) : ctx.lineTo(...p); }
+      ctx.strokeStyle = C.accent; ctx.lineWidth = 3; ctx.stroke();
+      let best = 1; for (let k = 1; k <= KMAX; k++) if (sp(k) > sp(best)) best = k;
+      ctx.beginPath(); ctx.arc(X(best), Y(sp(best)), 6, 0, 7); ctx.fillStyle = C.accent; ctx.fill();
+      Book.text(ctx, "best k = " + best + " → " + sp(best).toFixed(2) + "×", X(best) + (best > 7 ? -10 : 10), Y(sp(best)) - 14, { size: 12.5, weight: 700, color: C.accent, align: best > 7 ? "right" : "left" });
+      Book.text(ctx, "— speedup", L + 8, T + 6, { size: 11, color: C.accent, weight: 650 });
+      Book.text(ctx, "- - tokens per target pass", L + 8, T + 22, { size: 11, color: C.teal, weight: 650 });
+    },
+  });
+  Book.slider("su-a", "su-a-v", (v) => v.toFixed(2), (v) => { a = v; su.redraw(); });
+  Book.slider("su-c", "su-c-v", (v) => v.toFixed(2), (v) => { c = v; su.redraw(); });
+})();
+</script>
+</body>
+</html>

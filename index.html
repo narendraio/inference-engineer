@@ -1,0 +1,53 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>The Inference Engineer</title>
+<meta name="description" content="An illustrated, interactive book on LLM inference engineering: KV caches, batching, quantization, speculative decoding, GPUs, serving systems and production.">
+<script>try{var t=localStorage.getItem('ieb-theme');if(t==='light'||t==='dark')document.documentElement.dataset.theme=t}catch(e){}</script>
+<link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=EB+Garamond:ital,wght@0,400;0,500;0,600;0,700;1,400;1,500;1,600&family=Inter:wght@400;500;600&family=IBM+Plex+Mono:wght@400;500;600&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="assets/book.css">
+</head>
+<body class="cover" data-root="./">
+<main class="main"><article class="content">
+
+<div class="blank-col"></div>
+
+<section class="title-pg">
+  <div class="tp-top">An Illustrated, Interactive Book</div>
+  <div>
+    <h1>The <em>Inference</em> Engineer</h1>
+    <div class="orn">❦</div>
+    <p class="tp-sub">How large language models actually run in production, and how to make them fast, cheap and reliable</p>
+  </div>
+  <div class="tp-bot"><div class="tp-mark">IE</div>Sixteen Chapters in Four Parts</div>
+</section>
+
+<section class="ded-pg">
+  <p>For everyone who has watched a GPU memory graph climb to the ceiling and wondered where it all went.</p>
+  <div class="orn">❦</div>
+</section>
+
+<h2 class="fm-title">Preface</h2>
+<div class="fm-orn">❦</div>
+<p class="dropcap">You know Python. You may have called an LLM API or run a model with <code>transformers</code>. Now you want to understand what happens between “request in” and “tokens out”: why the first token is slow, why memory runs out, why batching works so well, and how teams serve billions of tokens a day on a sane budget.</p>
+<p>No GPU programming or deep-learning theory is assumed. Every idea is built up from first principles, and nearly every one comes with a figure you can play with: drag the sliders, press the buttons, and watch the machine work.</p>
+<p>The book is organised in four parts. The first lays the foundations; the second explains the physics that make inference fast or slow; the third tours the techniques every modern serving engine uses; and the fourth scales it all up to production.</p>
+<div class="how">
+  <div class="card hl-a"><h4>Animated figures</h4><p>Every core mechanism (KV caching, continuous batching, paged memory, FlashAttention tiling, speculative decoding) is drawn and set in motion.</p></div>
+  <div class="card hl-t"><h4>Playgrounds</h4><p>Calculators and simulators: roofline, KV-cache size, quantization error, cost per million tokens, fleet sizing.</p></div>
+  <div class="card hl-i"><h4>Worked cases</h4><p>Chatbots, coding assistants and batch pipelines, with the numbers engineers use for back-of-envelope math.</p></div>
+  <div class="card hl-m"><h4>Exercises</h4><p>Each chapter closes with a summary and a short set of exercises so the ideas stick.</p></div>
+</div>
+
+<h2 class="fm-title" id="toc-start">Contents</h2>
+<div class="fm-orn">❦</div>
+<div id="toc"></div>
+<p class="colophon">Hardware figures are approximate vendor specs and change quickly. Always measure on your own stack.</p>
+
+</article></main>
+<script src="assets/book.js"></script>
+</body>
+</html>

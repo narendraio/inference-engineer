@@ -1,0 +1,303 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Batching: Static to Continuous — The Inference Engineer</title>
+<script>try{var t=localStorage.getItem('ieb-theme');if(t==='light'||t==='dark')document.documentElement.dataset.theme=t}catch(e){}</script>
+<link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=EB+Garamond:ital,wght@0,400;0,500;0,600;0,700;1,400;1,500;1,600&family=Inter:wght@400;500;600&family=IBM+Plex+Mono:wght@400;500;600&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="../assets/book.css">
+</head>
+<body data-root="../" data-chapter="7">
+<main class="main"><article class="content">
+
+<header class="chapter-hero">
+  <div class="bignum">07</div>
+  <div class="kicker">Chapter 7 · Engine Techniques</div>
+  <h1>Batching: Static to Continuous</h1>
+  <p class="lead">Chapter 4 showed that a decode step for 64 users costs about the same as for one. This chapter is about actually getting 64 users onto the GPU at once — when they arrive at random times and want answers of wildly different lengths.</p>
+  <div class="meta"><span>⏱ 20 min read</span><span>▶ 2 interactives</span></div>
+</header>
+
+<div class="objectives">
+  <h4>By the end of this chapter you will</h4>
+  <ul>
+    <li>Explain why naïve (static) batching wastes GPU time and hurts latency.</li>
+    <li>Understand <b>continuous batching</b> (iteration-level scheduling), the core of every modern engine.</li>
+    <li>Know how <b>chunked prefill</b> prevents long prompts from freezing everyone else's stream.</li>
+    <li>Reason about scheduler knobs: max sequences, token budget, preemption.</li>
+  </ul>
+</div>
+
+<h2><span class="sec">7.1</span>Why batching is the biggest lever</h2>
+<p>In the memory-bound regime, each decode step reads all the weights whether it serves 1 sequence or 64. Batching shares that cost. Doubling the batch roughly doubles total throughput while barely changing per-user speed — until you hit the compute roof or run out of KV-cache memory.</p>
+<p>The challenge is that real traffic is messy. Requests arrive at random moments. One user wants a 10-token "yes/no", another a 2,000-token essay. How we group them decides whether the GPU is busy or idle.</p>
+
+<h2><span class="sec">7.2</span>Static batching and its problems</h2>
+<p>The classic approach from image-model serving: collect a batch of requests, run them together until <em>all</em> are finished, then take the next batch. For LLMs this goes wrong in three ways:</p>
+<ul>
+  <li><b>Waiting to start.</b> New requests queue until the current batch fully finishes.</li>
+  <li><b>Dead slots.</b> When a short request finishes, its slot sits empty until the longest request in the batch is done.</li>
+  <li><b>Padding.</b> Sequences of different lengths are padded to the same length, wasting compute and memory.</li>
+</ul>
+<p><b>Dynamic batching</b> (wait up to a few milliseconds to collect a batch) helps with the first problem but not the others — it still schedules whole requests at a time.</p>
+
+<h2><span class="sec">7.3</span>Continuous batching</h2>
+<p>The breakthrough, introduced by the Orca paper (2022) as <b>iteration-level scheduling</b>, is simple: the scheduler makes a decision <em>at every decode step</em>, not every request. When a sequence finishes, its slot is immediately given to a waiting request. The batch is a living thing — sequences join and leave every iteration.</p>
+
+<div class="figure wide">
+  <div class="fig-head"><span class="label">FIG 7.1</span><span class="title">Same 12 requests, two schedulers, 4 GPU slots</span><span class="badge">animated</span></div>
+  <div class="controls" style="border-top:0;border-bottom:1px solid var(--line)">
+    <div class="seg" id="bt-mode"><button data-v="static">Static batching</button><button data-v="cont" class="on">Continuous batching</button></div>
+    <button class="btn" id="bt-restart">↺ Replay</button>
+  </div>
+  <div class="stage"><canvas id="bt"></canvas></div>
+  <div class="readout" id="bt-read"></div>
+  <div class="caption"><b>Each row is a GPU batch slot; each bar a request</b> (number = request ID, darker first cell = prefill). Hatched areas are slots held by a batch but doing nothing. Toggle between modes: continuous batching finishes the same work sooner, with far less waiting, because a free slot is refilled on the very next step.</div>
+</div>
+
+<div class="callout example">
+  <div class="tag">● Real world</div>
+  <p>Continuous batching is why the jump from a hand-rolled <code>model.generate()</code> server to vLLM, SGLang, TGI or TensorRT-LLM (which calls it "in-flight batching") is so dramatic. Published benchmarks in 2023 reported order-of-magnitude throughput gains over static batching on the same hardware — with lower median latency, not higher. It is now table stakes: every serious engine does it.</p>
+</div>
+
+<p>Here's the whole idea in a few lines of Python:</p>
+<pre data-title="python · toy_continuous_batching.py"><code class="py">
+from collections import deque
+
+def serve(requests, max_slots=4):
+    """requests: list of (arrival_step, req_id, n_tokens_to_generate)"""
+    pending = deque(sorted(requests))
+    waiting, running, step, finished = deque(), {}, 0, []
+    while pending or waiting or running:
+        while pending and pending[0][0] <= step:          # new arrivals join the queue
+            waiting.append(pending.popleft())
+        while waiting and len(running) < max_slots:       # fill free slots EVERY step
+            _, rid, n = waiting.popleft()
+            running[rid] = n                              # (its first step = prefill)
+        for rid in list(running):                         # one decode step for the batch
+            running[rid] -= 1
+            if running[rid] == 0:                         # done -> slot frees immediately
+                del running[rid]
+                finished.append((rid, step))
+        step += 1
+    return finished
+</code></pre>
+
+<h2><span class="sec">7.4</span>Mixing prefill and decode: chunked prefill</h2>
+<p>A new request needs prefill — and a 16k-token prompt's prefill is a big, compute-heavy step. If the engine runs it as one giant step, every other user's stream <b>freezes</b> for that whole duration. Users see a stutter: tokens flowing, then a pause, then flowing again.</p>
+<p><b>Chunked prefill</b> splits long prompts into chunks (say 512–2,048 tokens) and mixes one chunk with the ongoing decode tokens in each step, under a fixed <b>token budget</b> per step. Decodes keep flowing; the prefill completes over several steps. Bonus: mixing compute-heavy prefill with memory-heavy decode uses both halves of the GPU better.</p>
+
+<div class="figure wide">
+  <div class="fig-head"><span class="label">FIG 7.2</span><span class="title">A 16k-token prompt arrives while 8 users are streaming</span><span class="badge">animated</span></div>
+  <div class="controls" style="border-top:0;border-bottom:1px solid var(--line)">
+    <div class="seg" id="cp-mode"><button data-v="0" class="on">Prefill all at once</button><button data-v="1">Chunked prefill</button></div>
+  </div>
+  <div class="stage"><canvas id="cp"></canvas></div>
+  <div class="caption"><b>Each block is one engine step; its width is how long it takes.</b> Without chunking, one enormous step blocks the 8 streaming users (a big inter-token-latency spike). With chunking, each step carries the 8 decode tokens plus a 2k-token slice of the prompt — steps are a bit longer, but nobody stalls. Numbers are illustrative.</div>
+</div>
+
+<h2><span class="sec">7.5</span>The scheduler's knobs</h2>
+<div class="table-wrap"><table>
+  <tr><th>Knob (vLLM name)</th><th>Meaning</th><th>Trade-off</th></tr>
+  <tr><td><code>max_num_seqs</code></td><td>Max sequences in a batch.</td><td>Higher → more throughput, slower per-token speed, more KV memory.</td></tr>
+  <tr><td><code>max_num_batched_tokens</code></td><td>Token budget per step (prefill chunks + decodes).</td><td>Higher → faster prefill (better TTFT) but longer steps (worse ITL).</td></tr>
+  <tr><td><code>enable_chunked_prefill</code></td><td>Split long prompts across steps.</td><td>Smoother ITL; slightly more scheduling work.</td></tr>
+  <tr><td>Scheduling policy</td><td>FCFS, or priority classes.</td><td>Priority lets interactive traffic jump ahead of batch jobs.</td></tr>
+  <tr><td>Preemption mode</td><td>What to do when KV memory runs out mid-generation.</td><td>Recompute (drop cache, redo prefill later) vs. swap to CPU memory.</td></tr>
+</table></div>
+
+<div class="callout insight">
+  <div class="tag">★ Key idea · preemption</div>
+  <p>Continuous batching admits requests optimistically — it doesn't know how long each answer will be. If sequences keep growing and the KV cache fills up, the scheduler must <b>preempt</b> someone: evict their cache and put them back in the queue. A few preemptions are healthy (you're using memory fully); lots of them mean you're overcommitted and wasting work. It's one of the most important metrics to watch in production (Chapter 16).</p>
+</div>
+
+<pre data-title="python · tuning the scheduler in vLLM"><code class="py">
+from vllm import LLM, SamplingParams
+
+llm = LLM(
+    model="meta-llama/Llama-3.1-8B-Instruct",
+    max_num_seqs=256,               # up to 256 concurrent sequences per step
+    max_num_batched_tokens=8192,    # token budget per step (prefill chunks + decodes)
+    enable_chunked_prefill=True,    # don't let long prompts freeze everyone else
+    gpu_memory_utilization=0.90,    # fraction of GPU memory for weights + KV cache
+)
+outs = llm.generate(["Hello!"] * 1000, SamplingParams(max_tokens=128))
+</code></pre>
+
+<div class="takeaways">
+  <h3>Key takeaways</h3>
+  <ul>
+    <li>Static batching wastes slots on finished requests and makes newcomers wait for the slowest request.</li>
+    <li><b>Continuous batching</b> schedules every iteration: finished sequences leave, new ones join immediately.</li>
+    <li><b>Chunked prefill</b> slices long prompts so decodes keep streaming; a per-step token budget controls the TTFT/ITL trade-off.</li>
+    <li>The batch size you can reach is bounded by KV-cache memory; overcommitting causes preemptions.</li>
+  </ul>
+</div>
+
+<div class="quiz-block">
+  <h3>Check yourself</h3>
+  <div class="quiz" data-answer="2">
+    <div class="q">1. In static batching, a batch has requests needing 10, 20 and 500 tokens. What happens after step 20?</div>
+    <div class="opts"><button>The batch ends</button><button>Two new requests take the free slots</button><button>Two slots sit idle until the 500-token request finishes</button><button>The long request is preempted</button></div>
+    <div class="explain">That's the core waste continuous batching eliminates.</div>
+  </div>
+  <div class="quiz" data-answer="0">
+    <div class="q">2. Users complain that streams "freeze" for ~1 second at random times. The likely culprit?</div>
+    <div class="opts"><button>Long prompts being prefilled in one step without chunking</button><button>Sampling with high temperature</button><button>Too few CUDA graphs</button><button>The tokenizer</button></div>
+    <div class="explain">A huge prefill step stalls all decodes in the batch. Chunked prefill fixes it.</div>
+  </div>
+  <div class="quiz" data-answer="3">
+    <div class="q">3. Raising <code>max_num_batched_tokens</code> (with chunked prefill) usually…</div>
+    <div class="opts"><button>Reduces KV-cache memory use</button><button>Improves both TTFT and ITL</button><button>Has no effect on latency</button><button>Speeds up prefill (TTFT) but makes each step longer (ITL)</button></div>
+    <div class="explain">Bigger chunks finish prefill sooner but each step carries more work, so decode tokens arrive less often.</div>
+  </div>
+</div>
+
+<nav id="chapter-nav"></nav>
+</article></main>
+<script src="../assets/book.js"></script>
+<script>
+/* ---------------- FIG 7.1: static vs continuous ---------------- */
+(function () {
+  const REQ = [[0, 6], [0, 12], [1, 4], [2, 9], [3, 5], [5, 7], [6, 3], [8, 10], [9, 4], [11, 6], [12, 5], [14, 8]].map(([a, n], i) => ({ id: i + 1, a, n }));
+  const SLOTS = 4;
+  function simulate(mode) {
+    const res = REQ.map((r) => ({ ...r, slot: -1, start: -1, end: -1 }));
+    const idle = []; // [slot, from, to] hatched
+    let step = 0, queue = [], next = 0, running = [], batchEnd = -1;
+    while (res.some((r) => r.end < 0)) {
+      while (next < res.length && res[next].a <= step) queue.push(res[next++]);
+      if (mode === "cont") {
+        for (let s = 0; s < SLOTS; s++) if (!running[s] && queue.length) { const r = queue.shift(); r.slot = s; r.start = step; running[s] = r; }
+      } else if (running.every((x) => !x)) {
+        if (queue.length) {
+          const batch = queue.splice(0, SLOTS);
+          batch.forEach((r, s) => { r.slot = s; r.start = step; running[s] = r; });
+          batchEnd = step + Math.max(...batch.map((r) => r.n));
+          for (let s = 0; s < SLOTS; s++) { const r = batch[s]; idle.push([s, r ? step + r.n : step, batchEnd]); }
+        }
+      }
+      step++;
+      for (let s = 0; s < SLOTS; s++) {
+        const r = running[s];
+        if (r && r.end < 0 && step - r.start >= r.n) { r.end = step; if (mode === "cont") running[s] = null; }
+      }
+      if (mode === "static" && step >= batchEnd) running = [];
+      if (step > 200) break;
+    }
+    return { res, idle, total: Math.max(...res.map((r) => r.end)) };
+  }
+  const SIM = { static: simulate("static"), cont: simulate("cont") };
+  const AXIS = Math.max(SIM.static.total, SIM.cont.total) + 1;
+  let mode = "cont";
+  const rd = document.getElementById("bt-read");
+  const SPEED = 4; // steps per second
+  const bt = Book.canvas(document.getElementById("bt"), {
+    height: (w) => (w < 560 ? 330 : 300),
+    draw(ctx, w, h, T) {
+      const C = Book.colors(), S = SIM[mode];
+      const now = Math.min(T * SPEED, AXIS + 0.001);
+      const L = 58, R = w - 12, top = 24, rowH = 36;
+      const X = (s) => L + (R - L) * s / AXIS;
+      // arrivals axis
+      Book.text(ctx, "arrivals", 8, top - 10, { size: 10.5, color: C.muted });
+      REQ.forEach((r) => { if (r.a <= now) { ctx.beginPath(); ctx.moveTo(X(r.a), top - 4); ctx.lineTo(X(r.a) - 4, top - 13); ctx.lineTo(X(r.a) + 4, top - 13); ctx.fillStyle = C.indigo; ctx.fill(); } });
+      for (let s = 0; s < SLOTS; s++) {
+        const y = top + 6 + s * (rowH + 6);
+        Book.box(ctx, L, y, R - L, rowH, 6, C.bg2);
+        Book.text(ctx, "slot " + (s + 1), 8, y + rowH / 2, { size: 11.5, color: C.muted, weight: 600 });
+      }
+      // idle hatches (static)
+      S.idle.forEach(([s, a, b]) => {
+        if (a >= now || b <= a) return;
+        const y = top + 6 + s * (rowH + 6), x1 = X(a), x2 = X(Math.min(b, now));
+        ctx.save(); ctx.beginPath(); ctx.rect(x1, y, x2 - x1, rowH); ctx.clip();
+        ctx.strokeStyle = Book.alpha(C.red, 0.5); ctx.lineWidth = 1.5;
+        for (let k = x1 - rowH; k < x2; k += 7) { ctx.beginPath(); ctx.moveTo(k, y + rowH); ctx.lineTo(k + rowH, y); ctx.stroke(); }
+        ctx.restore();
+      });
+      S.res.forEach((r) => {
+        if (r.start < 0 || r.start >= now) return;
+        const y = top + 6 + r.slot * (rowH + 6), x1 = X(r.start), x2 = X(Math.min(r.end, now));
+        const col = C.palette[r.id % C.palette.length];
+        Book.box(ctx, x1 + 1, y + 3, Math.max(2, x2 - x1 - 2), rowH - 6, 5, Book.alpha(col, 0.8));
+        Book.box(ctx, x1 + 1, y + 3, Math.min(X(r.start + 1) - x1 - 1, x2 - x1 - 2), rowH - 6, 5, col);
+        if (x2 - x1 > 16) Book.text(ctx, "" + r.id, x1 + 8, y + rowH / 2, { size: 12, weight: 700, color: "#fff" });
+      });
+      const qy = top + 6 + SLOTS * (rowH + 6) + 14;
+      // queue at "now"
+      const waiting = S.res.filter((r) => r.a <= now && r.start > now);
+      Book.text(ctx, "queue:", 8, qy + 10, { size: 11.5, color: C.muted, weight: 600 });
+      waiting.forEach((r, i) => { const col = C.palette[r.id % C.palette.length]; Book.box(ctx, L + i * 30, qy, 24, 20, 5, Book.alpha(col, 0.25), col); Book.text(ctx, "" + r.id, L + i * 30 + 12, qy + 10, { size: 11, weight: 700, align: "center", color: col }); });
+      // time axis
+      const ay = h - 26;
+      Book.line(ctx, L, ay, R, ay, C.line2);
+      for (let s = 0; s <= AXIS; s += 5) Book.text(ctx, "" + s, X(s), ay + 13, { size: 10.5, color: C.muted, align: "center" });
+      Book.text(ctx, "decode steps →", R, ay - 10, { size: 10.5, color: C.muted, align: "right" });
+      Book.line(ctx, X(now), top - 16, X(now), ay, Book.alpha(C.ink, 0.6), 1, [4, 3]);
+      // metrics
+      const done = S.res.filter((r) => r.end >= 0 && r.end <= now);
+      const startedRes = S.res.filter((r) => r.start >= 0 && r.start <= now);
+      const avgWait = startedRes.length ? startedRes.reduce((a, r) => a + (r.start - r.a), 0) / startedRes.length : 0;
+      const busy = S.res.reduce((a, r) => a + Math.max(0, Math.min(r.end, now) - r.start) * (r.start >= 0 && r.start < now ? 1 : 0), 0);
+      const util = now > 0 ? busy / (Math.min(now, S.total) * SLOTS) : 0;
+      const avgLat = done.length ? done.reduce((a, r) => a + (r.end - r.a), 0) / done.length : 0;
+      rd.innerHTML = [["Completed", done.length + " / " + REQ.length], ["Avg queue wait", avgWait.toFixed(1) + " <small>steps</small>"], ["Avg latency", avgLat.toFixed(1) + " <small>steps</small>"], ["Slot utilization", Math.round(Math.min(1, util) * 100) + "%"], ["All done at", now >= S.total ? S.total + " <small>steps</small>" : "…"]]
+        .map(([k, v]) => '<div class="stat"><div class="k">' + k + '</div><div class="v">' + v + "</div></div>").join("");
+      if (now >= AXIS) { /* hold final frame */ }
+    },
+  });
+  Book.seg(document.getElementById("bt-mode"), (v) => { mode = v; bt.t = 0; bt.play(); });
+  document.getElementById("bt-restart").onclick = () => { bt.t = 0; bt.play(); };
+})();
+
+/* ---------------- FIG 7.2: chunked prefill ---------------- */
+(function () {
+  let chunked = false;
+  // durations in ms (illustrative): decode-only step 25ms; full 16k prefill step ~ 900ms; chunk (2k) + decodes ~ 140ms
+  const plan = (c) => {
+    const s = [];
+    for (let i = 0; i < 4; i++) s.push({ d: 25, pre: 0 });
+    if (!c) s.push({ d: 900, pre: 16 });
+    else for (let i = 0; i < 8; i++) s.push({ d: 135, pre: 2 });
+    for (let i = 0; i < 6; i++) s.push({ d: 26, pre: 0, nine: true });
+    return s;
+  };
+  const cp = Book.canvas(document.getElementById("cp"), {
+    height: 230,
+    draw(ctx, w, h, T) {
+      const C = Book.colors();
+      const steps = plan(chunked);
+      const total = steps.reduce((a, s) => a + s.d, 0);
+      const AX = 1500;
+      const L = 16, R = w - 16, X = (ms) => L + (R - L) * ms / AX;
+      const now = Math.min((T % 6) / 4.5, 1) * total;
+      let t0 = 0, maxGap = 0;
+      steps.forEach((s, i) => {
+        const x1 = X(t0), x2 = X(Math.min(t0 + s.d, now));
+        if (now > t0) {
+          const y = 40, hh = 70;
+          const preFrac = s.pre ? (s.d - 25) / s.d : 0;
+          Book.box(ctx, x1 + 1, y, Math.max(1, x2 - x1 - 2), hh, 5, Book.alpha(C.teal, 0.85));
+          if (s.pre) Book.box(ctx, x1 + 1, y, Math.max(1, (x2 - x1 - 2)), hh * preFrac, 5, C.accent);
+          if (x2 - x1 > 46 && s.pre) Book.text(ctx, s.pre + "k prefill", (x1 + x2) / 2, y + hh * preFrac / 2, { size: 11, color: "#fff", align: "center", weight: 700 });
+          // token ticks for 8 streaming users at end of step
+          if (now >= t0 + s.d) for (let u = 0; u < 8; u++) { ctx.fillStyle = C.palette[u % 4]; ctx.fillRect(X(t0 + s.d) - 2, 128 + u * 7, 3, 5); }
+          maxGap = Math.max(maxGap, Math.min(s.d, now - t0));
+        }
+        t0 += s.d;
+      });
+      Book.text(ctx, "engine steps", L, 26, { size: 11.5, color: C.muted, weight: 600 });
+      Book.text(ctx, "tokens delivered to 8 streaming users", L, 196, { size: 11.5, color: C.muted, weight: 600 });
+      Book.text(ctx, "worst gap between tokens: " + Math.round(maxGap) + " ms", R, 26, { size: 12.5, weight: 700, align: "right", mono: true, color: maxGap > 300 ? C.red : C.green });
+      Book.line(ctx, X(now), 34, X(now), 190, Book.alpha(C.ink, 0.5), 1, [3, 3]);
+      Book.text(ctx, "time →", R, 214, { size: 10.5, color: C.muted, align: "right" });
+    },
+  });
+  Book.seg(document.getElementById("cp-mode"), (v) => { chunked = v === "1"; cp.t = 0; });
+})();
+</script>
+</body>
+</html>

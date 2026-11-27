@@ -1,0 +1,298 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Prefill vs. Decode — The Inference Engineer</title>
+<script>try{var t=localStorage.getItem('ieb-theme');if(t==='light'||t==='dark')document.documentElement.dataset.theme=t}catch(e){}</script>
+<link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=EB+Garamond:ital,wght@0,400;0,500;0,600;0,700;1,400;1,500;1,600&family=Inter:wght@400;500;600&family=IBM+Plex+Mono:wght@400;500;600&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="../assets/book.css">
+</head>
+<body data-root="../" data-chapter="4">
+<main class="main"><article class="content">
+
+<header class="chapter-hero">
+  <div class="bignum">04</div>
+  <div class="kicker">Chapter 4 · The Physics of Inference</div>
+  <h1>Prefill vs. Decode</h1>
+  <p class="lead">Every generation request has two personalities. Prefill is a sprinter that makes the GPU's math units sweat. Decode is a marathon where the math units mostly wait for memory. Understanding the difference is the key that unlocks every optimization in this book.</p>
+  <div class="meta"><span>⏱ 22 min read</span><span>▶ 2 interactives</span></div>
+</header>
+
+<div class="objectives">
+  <h4>By the end of this chapter you will</h4>
+  <ul>
+    <li>Explain why prefill is <b>compute-bound</b> and decode is <b>memory-bandwidth-bound</b>.</li>
+    <li>Compute <b>arithmetic intensity</b> and place a workload on a <b>roofline</b>.</li>
+    <li>Estimate the fastest possible decode speed of any model on any GPU in your head.</li>
+    <li>See why batching, quantization and speculative decoding all follow from this one idea.</li>
+  </ul>
+</div>
+
+<h2><span class="sec">4.1</span>Two phases, one request</h2>
+<p><b>Prefill</b> processes the entire prompt in a single forward pass. If the prompt has 2,000 tokens, all 2,000 go through each layer together, as one big matrix. Prefill produces the KV cache for the prompt and the first output token. It determines most of the <b>time to first token</b>.</p>
+<p><b>Decode</b> then generates the remaining tokens, one forward pass per token. Each pass processes just <em>one new token per sequence</em>. It determines the <b>time per output token</b>.</p>
+<p>Both phases run the exact same weights. The difference is the <em>shape</em> of the work: prefill multiplies the weight matrices by a tall matrix of many tokens (a <b>GEMM</b>, matrix × matrix); decode multiplies them by a single vector (a <b>GEMV</b>, matrix × vector). That shape difference changes everything.</p>
+
+<h2><span class="sec">4.2</span>Arithmetic intensity: work per byte</h2>
+<p>To do math, a GPU must first move the weights from its main memory (HBM) into its compute units. So every operation has two costs: <b>moving bytes</b> and <b>doing FLOPs</b>. The ratio is called <b>arithmetic intensity</b>:</p>
+<div class="formula">Arithmetic intensity = <span class="v">FLOPs performed ÷ bytes moved</span><small>Units: FLOPs/byte. High = math-heavy (compute-bound). Low = data-heavy (memory-bound).</small></div>
+<p>For a weight matrix in 16-bit precision (2 bytes per weight), each weight does one multiply-add (2 FLOPs) <em>per token</em> in the batch. So for a step that processes <i>n</i> tokens:</p>
+<div class="formula">AI ≈ (2 × params × <span class="v">n</span>) ÷ (2 × params) = <span class="v">n</span> FLOPs/byte<small>Decode with one user: n = 1. Prefill of a 2,000-token prompt: n = 2,000.</small></div>
+
+<div class="callout analogy">
+  <div class="tag">◆ Analogy</div>
+  <p>A chef (the tensor cores) can chop 1,000 vegetables a minute, but vegetables arrive by delivery truck (memory bandwidth). In prefill, one truckload feeds 2,000 dishes — the chef is the bottleneck. In decode with one user, a whole truckload is delivered to cook <em>one</em> dish, then driven away and brought back for the next. The chef spends 99% of the time waiting at the loading dock.</p>
+</div>
+
+<h2><span class="sec">4.3</span>Watching both phases on a real GPU</h2>
+<p>Below is a time-accurate sketch of Llama-3-8B (16 GB of BF16 weights) on an H100 (≈ 3.35 TB/s memory bandwidth, ≈ 989 TFLOPS dense BF16). Each bar shows how long the memory system and the math units are busy. Time per step is whichever is longer, since they overlap.</p>
+
+<div class="figure wide">
+  <div class="fig-head"><span class="label">FIG 4.1</span><span class="title">Prefill (2,048 tokens) vs. decode (1 token per step) on the same time axis</span><span class="badge">animated</span></div>
+  <div class="stage"><canvas id="pd"></canvas></div>
+  <div class="controls">
+    <button class="btn" id="pd-toggle">⏸ Pause</button>
+    <button class="btn" id="pd-restart">↺ Restart</button>
+    <div class="legend"><span><i style="background:var(--teal)"></i>loading weights from HBM</span><span><i style="background:var(--accent)"></i>tensor-core math</span></div>
+  </div>
+  <div class="caption"><b>Same 33 ms, wildly different output.</b> Prefill turns 33 ms of GPU time into 2,048 processed tokens because it reuses each loaded weight 2,048 times. Decode spends ~4.8 ms per step re-reading all 16 GB to produce a single token; the math takes ~0.02 ms of that. That's why decode for one user wastes the GPU — and why we batch.</div>
+</div>
+
+<h2><span class="sec">4.4</span>The roofline model</h2>
+<p>The <b>roofline</b> is a one-picture summary of any processor. The horizontal "roof" is peak compute. The slanted "wall" is memory bandwidth × arithmetic intensity: when you don't do enough math per byte, you can't reach peak. Where they meet is the <b>ridge point</b>:</p>
+<div class="formula">Ridge point = <span class="v">peak FLOPs/s ÷ memory bytes/s</span><small>H100: 989 TFLOPS ÷ 3.35 TB/s ≈ 295 FLOPs/byte. Below that, you're memory-bound.</small></div>
+<p>Move the slider to change how many tokens are processed per step (for decode, that's the batch size). Watch the dot climb the slope, then hit the roof.</p>
+
+<div class="figure wide">
+  <div class="fig-head"><span class="label">FIG 4.2</span><span class="title">Roofline explorer</span><span class="badge">interactive</span></div>
+  <div class="controls" style="border-top:0;border-bottom:1px solid var(--line)">
+    <select id="rf-gpu">
+      <option value="l4">NVIDIA L4 (24 GB)</option>
+      <option value="a100">NVIDIA A100 80GB</option>
+      <option value="h100" selected>NVIDIA H100 SXM</option>
+      <option value="h200">NVIDIA H200</option>
+      <option value="b200">NVIDIA B200</option>
+      <option value="mi300">AMD MI300X</option>
+    </select>
+    <select id="rf-model">
+      <option value="8">Llama-3-8B</option>
+      <option value="70">Llama-3-70B</option>
+    </select>
+    <div class="seg" id="rf-dt"><button data-v="2" class="on">BF16</button><button data-v="1">FP8</button></div>
+    <div class="slider"><div class="row"><span>Tokens per step (batch size)</span><b id="rf-n-v"></b></div><input type="range" id="rf-n" min="0" max="13" step="0.1" value="0"></div>
+  </div>
+  <div class="stage"><canvas id="rf"></canvas></div>
+  <div class="readout" id="rf-read"></div>
+  <div class="caption"><b>Simplified:</b> counts only weight traffic (no KV cache, activations or kernel overheads) and assumes peak dense tensor-core throughput. Real systems land below the roofline, but the <em>shape</em> — linear growth, then a flat ceiling — is exactly what you'll measure. Hardware specs are approximate; FP8 doubles tensor throughput on GPUs that support it (the A100 does not, so there FP8 only saves bytes).</div>
+</div>
+
+<div class="callout insight">
+  <div class="tag">★ Key idea</div>
+  <p>In the memory-bound region, <b>a step with 64 tokens takes about as long as a step with 1 token</b> — the weights must be read either way. So batching 64 users makes throughput ~64× higher at almost no latency cost. This is the single biggest lever in LLM serving, and Chapter 7 is devoted to it.</p>
+</div>
+
+<h2><span class="sec">4.5</span>The back-of-envelope formulas</h2>
+<p>Write these on a sticky note. They'll get you within 2× of reality for most decisions:</p>
+<div class="formula">Decode step time ≈ <span class="v">max( weight_bytes ÷ bandwidth , 2·params·batch ÷ peak_FLOPs )</span><small>Plus KV-cache reads, which grow with context length and batch (Chapter 5).</small></div>
+<div class="formula">Prefill time ≈ <span class="v">2 · params · prompt_tokens ÷ (peak_FLOPs × MFU)</span><small>MFU (model FLOPs utilization) of 40–60% is typical for well-tuned prefill.</small></div>
+
+<div class="table-wrap"><table>
+  <tr><th>Scenario</th><th>Estimate</th><th>Reality check</th></tr>
+  <tr><td>Llama-3-8B, BF16, H100, 1 user</td><td class="num">16 GB ÷ 3.35 TB/s ≈ 4.8 ms → ~210 tok/s</td><td>Good engines reach ~150–180 tok/s.</td></tr>
+  <tr><td>Llama-3-70B, BF16, 2×H100 (split)</td><td class="num">70 GB per GPU ÷ 3.35 TB/s ≈ 21 ms → ~48 tok/s</td><td>Plus communication between GPUs (Ch. 12).</td></tr>
+  <tr><td>Llama-3-70B, FP8, 1×H100</td><td class="num">70 GB ÷ 3.35 TB/s ≈ 21 ms → ~48 tok/s</td><td>Same speed on half the GPUs — why FP8 is popular (Ch. 9).</td></tr>
+  <tr><td>Prefill 8k tokens, 8B model, H100 @ 50% MFU</td><td class="num">2·8e9·8192 ÷ 495e12 ≈ 265 ms</td><td>That's your TTFT floor before any queueing.</td></tr>
+</table></div>
+
+<div class="callout example">
+  <div class="tag">● Real world</div>
+  <p>A team running a RAG chatbot noticed TTFT of ~1.2 s while tokens then streamed at ~25 ms each. Their prompts averaged 12k tokens (retrieved documents + system prompt) — prefill was the problem, not decode. Two fixes followed directly from this chapter: <b>retrieve fewer, better chunks</b> (fewer prefill FLOPs) and <b>cache the shared system-prompt prefix</b> (Chapter 8), cutting TTFT to ~400 ms without touching the GPU budget.</p>
+</div>
+
+<h2><span class="sec">4.6</span>Measure it yourself</h2>
+<p>This experiment shows the memory-bound plateau directly. Multiply a fixed weight matrix by an increasing number of token vectors:</p>
+<pre data-title="python · gemv_vs_gemm.py (needs a CUDA GPU)"><code class="py">
+import time, torch
+
+d = 8192
+W = torch.randn(d, d, device="cuda", dtype=torch.bfloat16)   # 128 MB "layer"
+
+def bench(tokens, iters=100):
+    x = torch.randn(tokens, d, device="cuda", dtype=torch.bfloat16)
+    for _ in range(10):
+        x @ W                                                  # warm-up
+    torch.cuda.synchronize(); t0 = time.perf_counter()
+    for _ in range(iters):
+        x @ W
+    torch.cuda.synchronize()
+    dt = (time.perf_counter() - t0) / iters
+    flops = 2 * tokens * d * d
+    moved = (W.numel() + 2 * x.numel()) * 2                    # bytes: weights + in/out
+    print(f"tokens={tokens:5d}  {dt * 1e6:8.1f} us  "
+          f"{flops / dt / 1e12:6.1f} TFLOP/s  AI={flops / moved:7.1f}")
+
+for n in [1, 4, 16, 64, 256, 1024, 4096]:
+    bench(n)
+# Expect: time is nearly flat from 1 to ~64-128 tokens (memory-bound),
+# then grows linearly once you cross the ridge point (compute-bound).
+</code></pre>
+
+<h2><span class="sec">4.7</span>What this explains</h2>
+<p>Almost every technique in the rest of the book is a response to the decode problem:</p>
+<ul>
+  <li><b>Batching</b> (Ch. 7) — share one weight read across many users: raise <i>n</i>.</li>
+  <li><b>Quantization</b> (Ch. 9) — fewer bytes per weight: shrink the denominator.</li>
+  <li><b>Speculative decoding</b> (Ch. 11) — verify several tokens per weight read: raise <i>n</i> for a single user.</li>
+  <li><b>KV-cache tricks</b> (Ch. 5, 8, 10) — at long contexts, KV reads rival weight reads; shrink them too.</li>
+  <li><b>Chunked prefill &amp; disaggregation</b> (Ch. 7, 14) — prefill and decode want different things, so schedule them (or place them) separately.</li>
+</ul>
+
+<div class="takeaways">
+  <h3>Key takeaways</h3>
+  <ul>
+    <li>Prefill = many tokens per pass = matrix×matrix = <b>compute-bound</b> → drives TTFT.</li>
+    <li>Decode = one token per sequence per pass = matrix×vector = <b>memory-bound</b> → drives time per output token.</li>
+    <li>Arithmetic intensity ≈ tokens per step (for 16-bit weights). The ridge point on an H100 is ≈ 300.</li>
+    <li>Decode lower bound: <b>weight bytes ÷ memory bandwidth</b> per step. Learn to compute it in your head.</li>
+    <li>Below the ridge, extra tokens per step are nearly free — the foundation of batching.</li>
+  </ul>
+</div>
+
+<div class="quiz-block">
+  <h3>Check yourself</h3>
+  <div class="quiz" data-answer="2">
+    <div class="q">1. A 13B-parameter model in BF16 runs on a GPU with 2 TB/s bandwidth at batch size 1. Roughly what's the best-case decode speed?</div>
+    <div class="opts"><button>~15 tokens/s</button><button>~400 tokens/s</button><button>~75 tokens/s</button><button>~2,000 tokens/s</button></div>
+    <div class="explain">26 GB ÷ 2 TB/s = 13 ms per step → ~77 tokens/s.</div>
+  </div>
+  <div class="quiz" data-answer="0">
+    <div class="q">2. You double the decode batch from 16 to 32 on an H100. What most likely happens to per-step latency?</div>
+    <div class="opts"><button>Barely changes — still memory-bound</button><button>Doubles</button><button>Halves</button><button>The GPU runs out of compute</button></div>
+    <div class="explain">AI of 32 is far below the ridge (~295), so the step is still dominated by reading weights. Throughput nearly doubles for free (until KV-cache reads start to matter).</div>
+  </div>
+  <div class="quiz" data-answer="3">
+    <div class="q">3. Which phase benefits most from a GPU with more FLOPs but the same memory bandwidth?</div>
+    <div class="opts"><button>Decode at batch 1</button><button>Tokenization</button><button>Streaming to the client</button><button>Prefill of long prompts</button></div>
+    <div class="explain">Prefill is compute-bound, so extra FLOPs directly reduce its time (and TTFT).</div>
+  </div>
+</div>
+
+<nav id="chapter-nav"></nav>
+</article></main>
+<script src="../assets/book.js"></script>
+<script>
+/* ---------------- FIG 4.1: prefill vs decode timeline ---------------- */
+(function () {
+  const MEM = 4.8, PRE = 33.1, DEC_C = 0.016, AXIS = 36, DUR = 7; // ms, seconds of animation
+  const pd = Book.canvas(document.getElementById("pd"), {
+    height: (w) => (w < 560 ? 330 : 300),
+    draw(ctx, w, h, T) {
+      const C = Book.colors();
+      const cycle = DUR + 1.5, t = T % cycle;
+      const now = Math.min(t / DUR, 1) * AXIS; // ms on the axis
+      const L = w < 560 ? 12 : 120, R = w - 16, X = (ms) => L + (R - L) * ms / AXIS;
+      const rows = [{ y: 40, name: "Prefill" }, { y: 160, name: "Decode" }];
+      const small = w < 560;
+      rows.forEach((r) => Book.text(ctx, r.name, small ? L : 14, small ? r.y - 22 : r.y + 22, { weight: 700, size: 15, serif: true }));
+      const lane = (y, s, e, col, label) => {
+        const a = X(s), b = X(Math.min(e, now));
+        if (now <= s) return;
+        Book.box(ctx, a, y, Math.max(b - a, 1.5), 18, 4, col);
+        if (label && now > e) Book.text(ctx, label, a + 4, y + 9, { size: 10.5, color: "#fff", weight: 650 });
+      };
+      // prefill row
+      Book.text(ctx, "memory", L - 6, 49, { size: 10.5, color: C.muted, align: "right" });
+      Book.text(ctx, "compute", L - 6, 73, { size: 10.5, color: C.muted, align: "right" });
+      Book.box(ctx, L, 40, R - L, 18, 4, C.bg2); Book.box(ctx, L, 64, R - L, 18, 4, C.bg2);
+      lane(40, 0, MEM, C.teal, "16 GB");
+      lane(64, 0, PRE, C.accent, "2·8B·2048 = 33 TFLOP");
+      const preDone = now >= PRE;
+      Book.text(ctx, preDone ? "✓ 2,048 tokens processed in 33 ms" : "processing 2,048 prompt tokens…", L, 100, { size: 12.5, weight: 650, color: preDone ? C.green : C.ink2 });
+      // decode row
+      Book.box(ctx, L, 160, R - L, 18, 4, C.bg2); Book.box(ctx, L, 184, R - L, 18, 4, C.bg2);
+      Book.text(ctx, "memory", L - 6, 169, { size: 10.5, color: C.muted, align: "right" });
+      Book.text(ctx, "compute", L - 6, 193, { size: 10.5, color: C.muted, align: "right" });
+      let made = 0;
+      for (let s = 0; s * MEM < AXIS; s++) {
+        const st = s * MEM;
+        lane(160, st, st + MEM - 0.15, C.teal, (X(MEM) - X(0) > 46) ? "16 GB" : "");
+        lane(184, st + MEM - 0.1, st + MEM - 0.1 + DEC_C + 0.12, C.accent);
+        if (now >= st + MEM) {
+          made++;
+          const x = X(st + MEM);
+          Book.text(ctx, "+1", x - 2, 216, { size: 10.5, color: C.accent, align: "right", weight: 700 });
+        }
+      }
+      Book.text(ctx, made + " token" + (made === 1 ? "" : "s") + " generated · tensor cores idle " + (100 - DEC_C / MEM * 100).toFixed(1) + "% of the time", L, 236, { size: 12.5, weight: 650, color: C.ink2 });
+      // axis
+      const ay = h - 34;
+      Book.line(ctx, L, ay, R, ay, C.line2, 1);
+      for (let ms = 0; ms <= AXIS; ms += 6) { Book.line(ctx, X(ms), ay - 4, X(ms), ay + 4, C.line2); Book.text(ctx, ms + " ms", X(ms), ay + 16, { size: 10.5, color: C.muted, align: "center" }); }
+      Book.line(ctx, X(now), 30, X(now), ay, Book.alpha(C.ink, 0.5), 1, [4, 4]);
+    },
+  });
+  const tg = document.getElementById("pd-toggle");
+  tg.onclick = () => { pd.toggle(); tg.textContent = pd.playing ? "⏸ Pause" : "▶ Play"; };
+  document.getElementById("pd-restart").onclick = () => { pd.t = 0; pd.play(); tg.textContent = "⏸ Pause"; };
+})();
+
+/* ---------------- FIG 4.2: roofline ---------------- */
+(function () {
+  const GPUS = {
+    l4: { name: "L4", tf: 121, bw: 0.3 }, a100: { name: "A100", tf: 312, bw: 2.04 }, h100: { name: "H100", tf: 989, bw: 3.35 },
+    h200: { name: "H200", tf: 989, bw: 4.8 }, b200: { name: "B200", tf: 2250, bw: 8.0 }, mi300: { name: "MI300X", tf: 1307, bw: 5.3 },
+  };
+  let gpu = "h100", P = 8e9, BPP = 2, n = 1;
+  const rd = document.getElementById("rf-read");
+  const rf = Book.canvas(document.getElementById("rf"), {
+    height: (w) => Math.min(380, Math.max(280, w * 0.5)), animate: true,
+    draw(ctx, w, h, t) {
+      const C = Book.colors(), G = GPUS[gpu];
+      const fp8 = BPP === 1, peak = G.tf * (fp8 && gpu !== "a100" ? 2 : 1) * 1e12, bw = G.bw * 1e12;
+      const L = 56, R = w - 18, TOP = 20, BOT = h - 40;
+      const xmin = 0, xmax = Math.log10(16384), ymin = Math.log10(1e11), ymax = Math.log10(peak * 3);
+      const X = (ai) => L + (R - L) * (Math.log10(ai) - xmin) / (xmax - xmin);
+      const Y = (f) => BOT - (BOT - TOP) * (Math.log10(f) - ymin) / (ymax - ymin);
+      // grid
+      for (let e = 0; e <= 4; e++) { const ai = Math.pow(10, e); Book.line(ctx, X(ai), TOP, X(ai), BOT, C.line, 1); Book.text(ctx, ai >= 1000 ? ai / 1000 + "k" : "" + ai, X(ai), BOT + 14, { size: 10.5, color: C.muted, align: "center" }); }
+      for (let e = 11; e <= 16; e++) { const f = Math.pow(10, e); if (Math.log10(f) > ymax) break; Book.line(ctx, L, Y(f), R, Y(f), C.line, 1); Book.text(ctx, (f / 1e12 >= 1 ? f / 1e12 : f / 1e12) + " TF", L - 6, Y(f), { size: 10, color: C.muted, align: "right" }); }
+      Book.text(ctx, "arithmetic intensity (FLOPs / byte) — log scale", (L + R) / 2, h - 10, { size: 11, color: C.muted, align: "center" });
+      // regions
+      const ridge = peak / bw;
+      ctx.fillStyle = Book.alpha(C.teal, 0.07); ctx.fillRect(L, TOP, X(ridge) - L, BOT - TOP);
+      ctx.fillStyle = Book.alpha(C.accent, 0.07); ctx.fillRect(X(ridge), TOP, R - X(ridge), BOT - TOP);
+      Book.text(ctx, "memory-bound", L + 8, TOP + 12, { size: 11.5, color: C.teal, weight: 700 });
+      Book.text(ctx, "compute-bound", R - 8, TOP + 12, { size: 11.5, color: C.accent, weight: 700, align: "right" });
+      // roofline
+      ctx.beginPath();
+      for (let lx = xmin; lx <= xmax; lx += 0.01) { const ai = Math.pow(10, lx); const f = Math.min(peak, bw * ai); const px = X(ai), py = Y(f); lx === xmin ? ctx.moveTo(px, py) : ctx.lineTo(px, py); }
+      ctx.strokeStyle = C.ink; ctx.lineWidth = 2.5; ctx.stroke();
+      Book.line(ctx, X(ridge), Y(peak), X(ridge), BOT, C.ink2, 1, [4, 4]);
+      Book.text(ctx, "ridge ≈ " + Math.round(ridge), X(ridge) + 5, BOT - 10, { size: 11, color: C.ink2, weight: 650 });
+      Book.text(ctx, "peak " + Math.round(peak / 1e12) + " TFLOPS", R - 4, Y(peak) - 10, { size: 11, color: C.ink2, align: "right" });
+      // point (AI ~ n * 2 / BPP since FLOPs = 2Pn, bytes = P*BPP)
+      const ai = (2 * n) / BPP;
+      const f = Math.min(peak, bw * ai);
+      const pulse = 7 + 2 * Math.sin(t * 5);
+      ctx.beginPath(); ctx.arc(X(ai), Y(f), pulse + 6, 0, 7); ctx.fillStyle = Book.alpha(C.accent, 0.2); ctx.fill();
+      ctx.beginPath(); ctx.arc(X(ai), Y(f), 7, 0, 7); ctx.fillStyle = C.accent; ctx.fill();
+      Book.text(ctx, n + " tok/step", X(ai) + (X(ai) > R - 90 ? -12 : 12), Y(f) + 16, { size: 12, weight: 700, color: C.accent, align: X(ai) > R - 90 ? "right" : "left" });
+      // readout
+      const stepMem = (P * BPP) / bw, stepC = (2 * P * n) / peak, step = Math.max(stepMem, stepC);
+      rd.innerHTML = [
+        ["Intensity", ai.toFixed(ai < 10 ? 1 : 0) + " <small>F/B</small>"], ["Attainable", (f / 1e12).toFixed(0) + " <small>TFLOPS</small>"],
+        ["% of peak", (f / peak * 100).toFixed(1) + "%"], ["Step time", (step * 1e3).toFixed(2) + " <small>ms</small>"],
+        ["Per-user speed", (1 / step).toFixed(0) + " <small>tok/s</small>"], ["Total throughput", Book.fmt(n / step, 1) + " <small>tok/s</small>"],
+      ].map(([k, v]) => '<div class="stat"><div class="k">' + k + '</div><div class="v">' + v + "</div></div>").join("");
+    },
+  });
+  document.getElementById("rf-gpu").addEventListener("change", (e) => { gpu = e.target.value; rf.redraw(); });
+  document.getElementById("rf-model").addEventListener("change", (e) => { P = parseFloat(e.target.value) * 1e9; rf.redraw(); });
+  Book.seg(document.getElementById("rf-dt"), (v) => { BPP = parseFloat(v); rf.redraw(); });
+  Book.slider("rf-n", "rf-n-v", (v) => Math.round(Math.pow(2, v)), (v) => { n = Math.round(Math.pow(2, v)); rf.redraw(); });
+})();
+</script>
+</body>
+</html>
