@@ -566,10 +566,10 @@
   }
 
   /* ---------- magnifying glass ----------
-     A round lens that follows the mouse. It holds a live copy of the open
+     A wide reading strip that follows the mouse up and down. It holds a live copy of the open
      book drawn at a higher scale, so text stays sharp; canvases are copied
      into it every frame so animations keep moving inside the lens.        */
-  const LENS = { on: false, z: 2.2, el: null, inner: null, copy: null, btn: null, dirty: true, mx: -1e4, my: -1e4, raf: 0, src: [], dst: [] };
+  const LENS = { on: false, z: 1.8, el: null, inner: null, copy: null, btn: null, dirty: true, mx: -1e4, my: -1e4, raf: 0, src: [], dst: [] };
   function initMagnifier() {
     const btn = mk("button", "tb mag", ICON_MAG);
     btn.setAttribute("aria-label", "Magnifying glass");
@@ -577,7 +577,7 @@
     E.bar.insertBefore(btn, E.bar.querySelector(".theme"));
     const lens = mk("div", "lens", '<div class="lens-inner"></div><div class="lens-zoom"></div>');
     body.append(lens);
-    Object.assign(LENS, { el: lens, inner: lens.querySelector(".lens-inner"), btn });
+    Object.assign(LENS, { el: lens, inner: lens.querySelector(".lens-inner"), zl: lens.querySelector(".lens-zoom"), btn });
     btn.addEventListener("click", () => toggleMag());
     document.addEventListener("keydown", (e) => {
       if (/INPUT|SELECT|TEXTAREA/.test(e.target.tagName) || e.metaKey || e.ctrlKey || e.altKey) return;
@@ -641,10 +641,23 @@
       c.clearRect(0, 0, d.width, d.height);
       c.drawImage(s, 0, 0);
     });
-    const L = LENS.el.offsetWidth, k = R.scale * LENS.z;
-    const dx = (LENS.mx - r.left) / R.scale, dy = (LENS.my - r.top) / R.scale;
-    LENS.el.style.transform = "translate(" + (LENS.mx - L / 2) + "px," + (LENS.my - L / 2) + "px)";
-    LENS.copy.style.transform = "translate(" + (L / 2 - dx * k) + "px," + (L / 2 - dy * k) + "px) scale(" + k + ")";
+    // A reading strip: it locks onto the text column under the mouse and shows
+    // whole lines, so the reader only moves up and down.
+    const s = R.scale, PAD = 28;
+    const mxD = (LENS.mx - r.left) / s, dy = (LENS.my - r.top) / s;
+    const colStart = mxD < PW ? MO : PW + MI;                   // design x where this page's text starts
+    const z = Math.min(LENS.z, (innerWidth - 32 - 2 * PAD) / (COLW * s));   // shrink zoom if a line won't fit
+    const k = s * z;
+    const W = Math.round(COLW * k + 2 * PAD), H = Math.round(Math.max(120, Math.min(220, 34 * 3.4 * k)));
+    if (LENS.el.offsetWidth !== W) LENS.el.style.width = W + "px";
+    if (LENS.el.offsetHeight !== H) LENS.el.style.height = H + "px";
+    const colCenter = r.left + (colStart + COLW / 2) * s;
+    const x = Math.max(16, Math.min(innerWidth - W - 16, colCenter - W / 2));
+    const y = Math.max(8, Math.min(innerHeight - 70 - H, LENS.my - H / 2));
+    LENS.el.style.transform = "translate(" + x + "px," + y + "px)";
+    LENS.copy.style.transform = "translate(" + (PAD - colStart * k) + "px," + (H / 2 - dy * k) + "px) scale(" + k + ")";
+    const label = z.toFixed(1) + "×";
+    if (LENS.zl.textContent !== label) LENS.zl.textContent = label;
     // keep running while visible so animated figures stay live in the lens
     LENS.raf = requestAnimationFrame(drawLens);
   }
