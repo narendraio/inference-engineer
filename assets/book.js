@@ -26,7 +26,7 @@
     { n: 10, slug: "10-fast-attention", title: "Making Attention Fast", blurb: "FlashAttention, online softmax, MQA/GQA/MLA and sliding windows." },
     { n: 11, slug: "11-speculative-decoding", title: "Speculative Decoding", blurb: "Guess several tokens cheaply, verify them in one pass — for free." },
     { n: 12, slug: "12-parallelism", title: "Parallelism & Mixture of Experts", blurb: "Tensor, pipeline, data and expert parallelism; fitting giants across GPUs." },
-    { n: 13, soon: true, slug: "13-metrics", title: "Measuring Performance", blurb: "TTFT, TPOT, throughput, goodput, percentiles and honest benchmarking." },
+    { n: 13, slug: "13-metrics", title: "Measuring Performance", blurb: "TTFT, TPOT, throughput, goodput, percentiles and honest benchmarking." },
     { n: 14, soon: true, slug: "14-serving-systems", title: "Serving Systems & Architecture", blurb: "Inside vLLM-style engines, routers, prefix-aware load balancing, disaggregation." },
     { n: 15, soon: true, slug: "15-cost-and-capacity", title: "Cost & Capacity Planning", blurb: "$/million tokens, Little's law, and sizing a fleet for real traffic." },
     { n: 16, soon: true, slug: "16-production", title: "Production Playbook & Capstone", blurb: "Observability, autoscaling, reliability — and designing a real system end-to-end." },
@@ -42,6 +42,9 @@
     get(k) { try { return localStorage.getItem(k); } catch (e) { return null; } },
     set(k, v) { try { localStorage.setItem(k, v); } catch (e) {} },
   };
+  const readJSON = (k, d) => { try { return JSON.parse(store.get(k)) || d; } catch (e) { return d; } };
+  const progressOf = (n) => parseFloat(store.get("ieb-prog-" + n) || "0") || 0;
+  const SAVED_K = CURRENT ? parseInt(store.get("ieb-pos-" + CURRENT) || "0", 10) || 0 : 0;
   const visited = new Set((store.get("ieb-visited") || "").split(",").filter(Boolean).map(Number));
   if (CURRENT) { visited.add(CURRENT); store.set("ieb-visited", [...visited].join(",")); }
 
@@ -62,6 +65,7 @@
 
   const ICON_L = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 18l-6-6 6-6"/></svg>';
   const ICON_MAG = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="10.5" cy="10.5" r="6.5"/><path d="M15.5 15.5L21 21"/></svg>';
+  const ICON_BM = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"><path d="M6 3h12v18l-6-4.5L6 21z"/></svg>';
   const ICON_R = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 18l6-6-6-6"/></svg>';
 
   /* ==========================================================================
@@ -83,16 +87,19 @@
     // table-of-contents drawer
     const side = mk("nav", "sidebar");
     side.setAttribute("aria-label", "Chapters");
-    let html = '<a class="toc cover-link" href="' + ROOT + 'index.html"><span class="n">❦</span><span>Cover &amp; front matter</span></a>';
+    let html = '<a class="toc cover-link" href="' + ROOT + 'index.html"><span class="n">❦</span><span>Cover &amp; front matter</span></a>' +
+      '<div class="bm-wrap"></div>';
     PARTS.forEach((p) => {
       html += '<div class="part">' + p.name + "</div>";
       p.chapters.forEach((n) => {
         const c = CHAPTERS[n - 1];
         html += '<a class="toc' + (n === CURRENT ? " active" : "") + (c.soon ? " soon" : "") + '" href="' + href(c) + '"><span class="n">' + n + "</span><span>" + c.title +
-          (c.soon ? ' <em class="soon-tag">forthcoming</em>' : "") + "</span>" + (visited.has(n) && n !== CURRENT ? '<span class="done">✓</span>' : "") + "</a>";
+          (c.soon ? ' <em class="soon-tag">forthcoming</em>' : "") + "</span>" + progressMark(n) + "</a>";
       });
     });
+    html += '<div class="part">Back matter</div><a class="toc" href="' + ROOT + 'index.html#glossary-start"><span class="n">§</span><span>Glossary</span></a>';
     side.innerHTML = html;
+    E.side = side;
     const scrim = mk("div", "scrim");
 
     // floating toolbar under the book
@@ -103,6 +110,25 @@
       '<button class="tb theme" aria-label="Toggle dark mode" title="Day / night"></button>');
     body.append(side, scrim, bar);
     E.bar = bar; E.where = bar.querySelector(".where");
+    renderBookmarks();
+    if (CURRENT) {
+      const bm = mk("button", "tb bm", ICON_BM);
+      bm.setAttribute("aria-label", "Bookmark this page");
+      bm.title = "Bookmark this page (B)";
+      bm.addEventListener("click", toggleBookmark);
+      bar.insertBefore(bm, bar.querySelector(".theme"));
+      E.bmBtn = bm;
+    } else {
+      const last = (store.get("ieb-last") || "").split(":").map(Number);
+      const c = CHAPTERS[last[0] - 1];
+      if (c && !c.soon) {
+        const a = mk("a", "tb-chip", "Continue · Ch. " + c.n + " →");
+        a.href = href(c) + "#p=" + (last[1] || 0);
+        a.title = "Continue reading " + c.title;
+        bar.insertBefore(a, bar.querySelector(".theme"));
+        bar.insertBefore(mk("span", "sep"), bar.querySelector(".theme"));
+      }
+    }
 
     const themeBtn = bar.querySelector(".theme");
     const paintIcon = () => (themeBtn.innerHTML = isDark() ? ICON_SUN : ICON_MOON);
@@ -158,7 +184,7 @@
       '<div class="page verso"><div class="rh"></div><div class="folio"></div></div>' +
       '<div class="page recto"><div class="rh"></div><div class="folio"></div></div>' +
       '<div class="tw"></div><div class="gutter"></div>' +
-      '<button class="corner prev" aria-label="Previous page"></button><button class="corner next" aria-label="Next page"></button>';
+      '<button class="corner prev" aria-label="Previous page"></button><button class="corner next" aria-label="Next page"></button><div class="bm-flag"></div>';
     const tw = inner.querySelector(".tw");
     tw.append(article);
     if (IS_COVER) {
@@ -193,6 +219,7 @@
       if (e.key === "ArrowRight" || e.key === "PageDown" || (e.key === " " && tag !== "BUTTON")) { e.preventDefault(); go(1); }
       else if (e.key === "ArrowLeft" || e.key === "PageUp") { e.preventDefault(); go(-1); }
       else if (e.key === "Home") { e.preventDefault(); jump(0); }
+      else if ((e.key === "b" || e.key === "B") && CURRENT) toggleBookmark();
       else if (e.key === "End") { e.preventDefault(); jump(spreads() - 1); }
     });
     let wheelAcc = 0, wheelT = 0;
@@ -218,14 +245,22 @@
     initMagnifier();
     const ready = () => {
       recount();
+      R.ready = true;
       const h = location.hash;
+      const pm = /^#p=(\d+)$/.exec(h);
       if (h === "#end") { if (IS_COVER) openCover(true); jump(spreads() - 1); }
+      else if (pm && !IS_COVER) jump(parseInt(pm[1], 10));
+      else if (!IS_COVER && !h && SAVED_K > 0 && SAVED_K < spreads()) {
+        jump(SAVED_K);
+        toast("Opened where you left off", "Start from the beginning", () => jump(0));
+      }
       else if (IS_COVER && h && h !== "#") {
         const target = document.getElementById(h.slice(1) === "contents" ? "toc-start" : h.slice(1));
         openCover(true);
         if (target) jump(Math.floor(colOf(target) / 2));
       }
       setTimeout(recount, 500);
+      paint();
     };
     (document.fonts && document.fonts.ready ? document.fonts.ready : Promise.resolve()).then(ready);
   }
@@ -273,6 +308,15 @@
     const p = spreads() > 1 ? R.k / (spreads() - 1) : 0;
     E.stackL.style.width = 3 + 18 * p + "px";
     E.stackR.style.width = 3 + 18 * (1 - p) + "px";
+    if (CURRENT && R.ready) {
+      store.set("ieb-pos-" + CURRENT, String(R.k));
+      store.set("ieb-last", CURRENT + ":" + R.k);
+      const done = (R.k + 1) / spreads();
+      if (done > progressOf(CURRENT)) store.set("ieb-prog-" + CURRENT, done.toFixed(3));
+    }
+    const marked = CURRENT && bookmarks().some((b) => b.n === CURRENT && b.k === R.k);
+    if (E.bmBtn) E.bmBtn.classList.toggle("on", !!marked);
+    E.inner.classList.toggle("bookmarked", !!marked);
     if (IS_COVER && !R.open) E.where.textContent = "Open the book →";
     else {
       const a = folioFor(lc), b = folioFor(rc);
@@ -320,6 +364,205 @@
       const pv = CHAPTERS[CURRENT - 2];
       location.href = pv ? href(pv) + "#end" : ROOT + "index.html#end";
     }
+  }
+
+
+
+  /* ==========================================================================
+     Glossary: hover definitions in the text and a glossary page at the back.
+     The first use of each term in a chapter is linked automatically.
+     ========================================================================== */
+  const GLOSSARY = [
+    ["Arithmetic intensity", "FLOPs performed per byte moved from memory. Low intensity means the GPU waits on memory; high intensity means it waits on compute.", ["arithmetic intensity"]],
+    ["Attention head", "One of several parallel attention computations in a layer, each with its own query, key and value projections.", ["attention head", "attention heads"]],
+    ["Batch", "A group of sequences processed together in one forward pass, so the cost of reading the weights is shared among them.", []],
+    ["Chunked prefill", "Splitting a long prompt's prefill into pieces and mixing each piece with ongoing decode steps, so streaming users don't stall.", ["chunked prefill"]],
+    ["Compute-bound", "Limited by arithmetic throughput rather than memory bandwidth. Prefill of a long prompt is usually compute-bound.", ["compute-bound"]],
+    ["Continuous batching", "Scheduling at every decode step: finished sequences leave the batch and waiting ones join immediately. Also called iteration-level or in-flight batching.", ["continuous batching", "iteration-level scheduling", "in-flight batching"]],
+    ["CUDA graph", "A recorded sequence of GPU kernel launches that can be replayed with a single launch, cutting CPU overhead for small decode steps.", ["CUDA graph", "CUDA graphs"]],
+    ["Decode", "The token-by-token generation phase. Each step processes one new token per sequence and is usually memory-bound.", ["decode phase", "decode step", "decode steps"]],
+    ["Draft model", "A small, fast model that proposes tokens for a larger target model to verify in speculative decoding.", ["draft model"]],
+    ["Embedding", "The vector that represents a token inside the model; the first layer looks it up from a table.", ["embedding", "embeddings"]],
+    ["Expert parallelism", "Placing different experts of a mixture-of-experts model on different GPUs and routing tokens between them.", ["expert parallelism"]],
+    ["FlashAttention", "An attention algorithm that processes tiles in fast on-chip memory and never writes the full attention matrix to HBM.", ["FlashAttention"]],
+    ["FP8", "An 8-bit floating-point number format. Used for weights, activations or the KV cache on recent GPUs to halve memory versus BF16.", ["FP8"]],
+    ["GQA", "Grouped-query attention: several query heads share one key/value head, shrinking the KV cache.", ["GQA", "grouped-query attention"]],
+    ["Goodput", "The rate of requests that finished within their latency targets (SLOs). Requests that missed count for nothing.", ["goodput"]],
+    ["HBM", "High-bandwidth memory: the GPU's main memory. Large (tens to hundreds of GB) but far slower than on-chip SRAM.", ["HBM"]],
+    ["INT4", "A 4-bit integer format used to store quantized weights at a quarter of BF16's size.", ["INT4"]],
+    ["INT8", "An 8-bit integer format used for quantized weights and sometimes activations.", ["INT8"]],
+    ["ITL", "Inter-token latency: the gap between two consecutive output tokens of a request.", ["ITL", "inter-token latency"]],
+    ["Kernel", "A function that runs on the GPU. Each operation in a model (a matrix multiply, a softmax) becomes one or more kernels.", ["kernel fusion"]],
+    ["KV cache", "Stored keys and values for every token already processed, so each decode step only computes the new token. Often the largest user of GPU memory.", ["KV cache", "KV-cache"]],
+    ["Logits", "The raw scores the model outputs for every token in the vocabulary, before softmax turns them into probabilities.", ["logits"]],
+    ["Memory-bound", "Limited by how fast data can be read from memory rather than by arithmetic. Small-batch decode is memory-bound.", ["memory-bound"]],
+    ["MLA", "Multi-head latent attention: stores a compressed latent vector per token instead of full keys and values, shrinking the KV cache.", ["MLA"]],
+    ["MoE", "Mixture of experts: each layer has many expert networks and a router sends each token to only a few of them.", ["MoE", "mixture of experts", "mixture-of-experts"]],
+    ["MQA", "Multi-query attention: all query heads share a single key/value head.", ["MQA"]],
+    ["p99", "The 99th percentile: 99% of requests were at least this fast; one in a hundred was slower.", ["p99"]],
+    ["PagedAttention", "Storing the KV cache in fixed-size blocks, like virtual-memory pages, so memory isn't wasted on fragmentation or reservations.", ["PagedAttention"]],
+    ["Pipeline parallelism", "Splitting a model's layers into stages on different GPUs, passing activations from one stage to the next.", ["pipeline parallelism"]],
+    ["Preemption", "Evicting a running sequence's KV cache when memory runs out, to recompute or swap it back later.", ["preemption", "preempt", "preempted"]],
+    ["Prefill", "Processing the whole prompt in one parallel pass to build the KV cache and produce the first token. Usually compute-bound.", ["prefill"]],
+    ["Prefix caching", "Reusing the KV cache of a shared prompt prefix (such as a system prompt) across requests instead of recomputing it.", ["prefix caching", "prefix cache"]],
+    ["Quantization", "Storing weights, activations or the KV cache in fewer bits (for example 8 or 4) to save memory and bandwidth.", ["quantization", "quantized"]],
+    ["Roofline model", "A chart of achievable performance against arithmetic intensity, bounded by memory bandwidth on one side and peak compute on the other.", ["roofline"]],
+    ["SLO", "Service-level objective: a latency or quality target such as \"p99 TTFT under 2 seconds\".", ["SLO", "SLOs"]],
+    ["SM", "Streaming multiprocessor: one of the GPU's many independent cores, each with its own tensor cores and SRAM.", ["SM", "SMs", "streaming multiprocessor"]],
+    ["Softmax", "The function that turns a vector of scores into probabilities that sum to one.", ["softmax"]],
+    ["Speculative decoding", "Cheaply guessing several tokens ahead, then verifying them all in one pass of the large model, keeping only the ones it agrees with.", ["speculative decoding"]],
+    ["SRAM", "The GPU's small, very fast on-chip memory (shared memory and caches).", ["SRAM"]],
+    ["Temperature", "A sampling setting that sharpens (low) or flattens (high) the probability distribution before a token is drawn.", ["temperature"]],
+    ["Tensor core", "Specialised GPU units that perform small matrix multiplies very quickly, providing most of a GPU's FLOPs.", ["tensor core", "tensor cores"]],
+    ["Tensor parallelism", "Splitting each layer's matrices across GPUs so they compute one layer together, exchanging results every layer.", ["tensor parallelism"]],
+    ["Throughput", "Total work per second across all users, usually output tokens per second.", ["throughput"]],
+    ["Token", "The unit of text a model reads and writes: a word, part of a word or a symbol, depending on the tokenizer.", ["tokenizer"]],
+    ["Top-k", "Sampling only from the k most likely tokens.", ["top-k"]],
+    ["Top-p", "Nucleus sampling: sampling from the smallest set of tokens whose probabilities add up to p.", ["top-p"]],
+    ["TPOT", "Time per output token: the average gap between tokens after the first one. The inverse of the tokens per second a user sees.", ["TPOT"]],
+    ["TTFT", "Time to first token: from sending the request to receiving the first output token, including queueing and prefill.", ["TTFT"]],
+  ];
+
+  function linkGlossary() {
+    const content = document.querySelector("article.content");
+    if (!content) return;
+    const forms = [];  // [form, index]
+    GLOSSARY.forEach(([term, , alts], i) => (alts.length ? alts : [term]).forEach((f) => forms.push([f, i])));
+    forms.sort((a, b) => b[0].length - a[0].length);
+    const esc = (x) => x.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const re = new RegExp("(?<![\\w-])(" + forms.map((f) => esc(f[0])).join("|") + ")(?![\\w-])", "gi");
+    const lookup = new Map();
+    forms.forEach(([f, i]) => lookup.set(f.toLowerCase(), { f, i }));
+    const SKIP = "pre, code, kbd, h1, h2, h3, h4, a, button, .figure, .quiz, .chapter-hero, .part-page, .formula, .tag, .gl, .chapter-nav, .objectives, script, style, th";
+    const used = new Set();
+    const walker = document.createTreeWalker(content, NodeFilter.SHOW_TEXT, {
+      acceptNode: (n) => (n.parentElement.closest(SKIP) ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_ACCEPT),
+    });
+    const nodes = [];
+    while (walker.nextNode()) nodes.push(walker.currentNode);
+    nodes.forEach((node) => {
+      let cur = node;
+      for (;;) {
+        re.lastIndex = 0;
+        let m, hit = null;
+        while ((m = re.exec(cur.data))) {
+          const L = lookup.get(m[1].toLowerCase());
+          if (!L || used.has(L.i)) continue;
+          const acronym = L.f === L.f.toUpperCase() || /[A-Z].*[A-Z]/.test(L.f);
+          if (acronym && m[1] !== L.f) continue;   // "SM" must not match "sm"
+          hit = { m, L }; break;
+        }
+        if (!hit) break;
+        used.add(hit.L.i);
+        const after = cur.splitText(hit.m.index);
+        const rest = after.splitText(hit.m[1].length);
+        const span = document.createElement("span");
+        span.className = "gl";
+        span.dataset.gl = hit.L.i;
+        span.tabIndex = 0;
+        after.parentNode.replaceChild(span, after);
+        span.append(after);
+        cur = rest;
+      }
+    });
+  }
+
+  function buildGlossaryPage() {
+    const dl = document.getElementById("glossary");
+    if (!dl) return;
+    dl.innerHTML = GLOSSARY.map(([t, d]) => '<div class="gl-entry"><dt>' + t + "</dt><dd>" + d + "</dd></div>")
+      .sort((a, b) => a.replace(/<[^>]+>/g, "").localeCompare(b.replace(/<[^>]+>/g, ""), "en", { sensitivity: "base" })).join("");
+  }
+
+  function initGlossaryTips() {
+    const tip = mk("div", "gl-tip");
+    tip.setAttribute("role", "tooltip");
+    body.append(tip);
+    let pinned = null;
+    const show = (el) => {
+      const g = GLOSSARY[+el.dataset.gl];
+      if (!g) return;
+      tip.innerHTML = "<b></b><span></span>";
+      tip.firstChild.textContent = g[0];
+      tip.lastChild.textContent = g[1];
+      tip.classList.add("show");
+      const r = el.getBoundingClientRect(), tw = tip.offsetWidth, th = tip.offsetHeight;
+      const x = Math.max(10, Math.min(innerWidth - tw - 10, r.left + r.width / 2 - tw / 2));
+      const y = r.top - th - 10 > 8 ? r.top - th - 10 : r.bottom + 10;
+      tip.style.transform = "translate(" + x + "px," + y + "px)";
+    };
+    const hide = () => { tip.classList.remove("show"); pinned = null; };
+    document.addEventListener("mouseover", (e) => { const el = e.target.closest && e.target.closest(".gl"); if (el && !pinned) show(el); });
+    document.addEventListener("mouseout", (e) => { const el = e.target.closest && e.target.closest(".gl"); if (el && !pinned) tip.classList.remove("show"); });
+    document.addEventListener("focusin", (e) => { if (e.target.classList && e.target.classList.contains("gl")) show(e.target); });
+    document.addEventListener("focusout", (e) => { if (e.target.classList && e.target.classList.contains("gl")) hide(); });
+    document.addEventListener("click", (e) => {
+      const el = e.target.closest && e.target.closest(".gl");
+      if (el) { e.stopPropagation(); if (pinned === el) hide(); else { pinned = el; show(el); } }
+      else if (pinned) hide();
+    }, true);
+    addEventListener("keydown", (e) => { if (e.key === "Escape") hide(); });
+    addEventListener("resize", hide);
+  }
+
+  /* ---------- reading progress, bookmarks, toast ---------- */
+  function progressMark(n) {
+    if (n === CURRENT) return "";
+    const p = progressOf(n);
+    if (p >= 0.95) return '<span class="done">✓</span>';
+    if (p > 0) return '<span class="done part-read">' + Math.round(p * 100) + "%</span>";
+    return visited.has(n) ? '<span class="done part-read">·</span>' : "";
+  }
+  const bookmarks = () => readJSON("ieb-bm", []);
+  function pageLabel(k) {
+    const a = folioFor(2 * k), b = folioFor(2 * k + 1);
+    return a && b ? "pp. " + a + "–" + b : "p. " + (a || b || 1);
+  }
+  function toggleBookmark() {
+    if (!CURRENT || !E.tw) return;
+    let list = bookmarks();
+    const i = list.findIndex((b) => b.n === CURRENT && b.k === R.k);
+    if (i >= 0) list.splice(i, 1);
+    else list.push({ n: CURRENT, k: R.k, label: pageLabel(R.k) });
+    list.sort((a, b) => a.n - b.n || a.k - b.k);
+    store.set("ieb-bm", JSON.stringify(list));
+    renderBookmarks();
+    paint();
+    toast(i >= 0 ? "Bookmark removed" : "Bookmarked " + pageLabel(R.k) + " · find it under Contents");
+  }
+  function renderBookmarks() {
+    const wrap = E.side && E.side.querySelector(".bm-wrap");
+    if (!wrap) return;
+    const list = bookmarks();
+    if (!list.length) { wrap.innerHTML = ""; return; }
+    wrap.innerHTML = '<div class="part">Bookmarks</div>' + list.map((b, i) => {
+      const c = CHAPTERS[b.n - 1];
+      return '<div class="bm-row"><a class="toc" href="' + href(c) + "#p=" + b.k + '"><span class="n">' + b.n + "</span><span>" + c.title + ' <em class="soon-tag">' + b.label + '</em></span></a><button class="bm-del" data-i="' + i + '" aria-label="Remove bookmark">×</button></div>';
+    }).join("");
+    wrap.querySelectorAll(".bm-del").forEach((btn) => btn.addEventListener("click", () => {
+      const l = bookmarks(); l.splice(+btn.dataset.i, 1); store.set("ieb-bm", JSON.stringify(l)); renderBookmarks(); if (E.tw) paint();
+    }));
+    // following a bookmark inside the same chapter: just turn to it
+    wrap.querySelectorAll("a.toc").forEach((a) => a.addEventListener("click", (e) => {
+      const m = /chapters\/(\d+)-[^#]*#p=(\d+)$/.exec(a.getAttribute("href"));
+      if (m && +m[1] === CURRENT && E.tw) { e.preventDefault(); body.classList.remove("nav-open"); jump(+m[2]); }
+    }));
+  }
+  let toastT = 0;
+  function toast(msg, action, fn) {
+    let t = document.querySelector(".toast");
+    if (!t) { t = mk("div", "toast"); body.append(t); }
+    t.innerHTML = "<span></span>";
+    t.firstChild.textContent = msg;
+    if (action) {
+      const b = mk("button", "", "");
+      b.textContent = action;
+      b.addEventListener("click", () => { fn(); t.classList.remove("show"); });
+      t.append(b);
+    }
+    t.classList.add("show");
+    clearTimeout(toastT);
+    toastT = setTimeout(() => t.classList.remove("show"), action ? 7000 : 2600);
   }
 
   /* ---------- magnifying glass ----------
@@ -493,21 +736,6 @@
           q.classList.add("answered");
         })
       );
-    });
-  }
-
-  /* ---------- reveal on scroll ---------- */
-  function initReveal() {
-    const els = document.querySelectorAll(".content > h2, .content > .figure, .content > .callout, .content > .two-col, .content > .table-wrap, .content > .takeaways, .reveal");
-    if (!("IntersectionObserver" in window)) return;
-    const io = new IntersectionObserver((entries) => {
-      entries.forEach((e) => { if (e.isIntersecting) { e.target.classList.add("in"); io.unobserve(e.target); } });
-    }, { rootMargin: "0px 0px -8% 0px" });
-    els.forEach((el) => {
-      const r = el.getBoundingClientRect();
-      if (r.top < window.innerHeight) return; // already on screen: don't hide it
-      el.classList.add("reveal");
-      io.observe(el);
     });
   }
 
@@ -697,7 +925,9 @@
     highlightAll();
     initQuizzes();
     buildPage();
-    if (IS_COVER) buildCoverToc();
+    if (IS_COVER) { buildCoverToc(); buildGlossaryPage(); }
+    if (CURRENT) linkGlossary();
+    initGlossaryTips();
     buildChrome();
   }
 
@@ -722,7 +952,8 @@
       html += '<div class="toc-part-title">' + p.name + '</div><div class="toc-grid">';
       p.chapters.forEach((n) => {
         const c = CHAPTERS[n - 1];
-        const status = c.soon ? '<span class="pg">forthcoming</span>' : visited.has(n) ? '<span class="pg read">✓ read</span>' : '<span class="pg">read →</span>';
+        const pr = progressOf(n);
+        const status = c.soon ? '<span class="pg">forthcoming</span>' : pr >= 0.95 ? '<span class="pg read">✓ read</span>' : pr > 0 ? '<span class="pg read">' + Math.round(pr * 100) + "% read</span>" : '<span class="pg">read →</span>';
         html += '<a class="toc-row' + (c.soon ? " soon" : "") + '" href="' + href(c) + '"><span class="line"><span class="n">' + n + '.</span><span class="tt">' + c.title + '</span><span class="dots"></span>' + status + '</span><span class="b">' + c.blurb + "</span></a>";
       });
       html += "</div>";

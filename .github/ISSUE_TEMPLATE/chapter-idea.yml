@@ -1,0 +1,23 @@
+name: Chapter or figure idea
+description: Propose new content, a new figure, or an outline for a forthcoming chapter
+title: "[Idea] "
+labels: ["content"]
+body:
+  - type: textarea
+    id: idea
+    attributes:
+      label: The idea
+      description: What should readers understand afterwards?
+    validations:
+      required: true
+  - type: textarea
+    id: outline
+    attributes:
+      label: Outline or sketch
+      description: Sections, a figure sketch, or the interaction you have in mind
+  - type: checkboxes
+    id: help
+    attributes:
+      label: Contributing
+      options:
+        - label: I'd like to write or build this myself

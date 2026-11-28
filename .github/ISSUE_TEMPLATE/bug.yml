@@ -1,0 +1,29 @@
+name: Reader bug
+description: Something in the book reader or a figure doesn't work
+title: "[Bug] "
+labels: ["bug"]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: What you did, what you expected, and what you saw instead
+    validations:
+      required: true
+  - type: input
+    id: where
+    attributes:
+      label: Where
+      placeholder: "Ch. 7, Fig 7.1"
+  - type: input
+    id: browser
+    attributes:
+      label: Browser and window size
+      placeholder: "Chrome 131 on macOS, 1440×900, dark mode"
+    validations:
+      required: true
+  - type: textarea
+    id: shot
+    attributes:
+      label: Screenshot
+      description: Drag an image here if it helps

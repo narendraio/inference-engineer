@@ -1,0 +1,29 @@
+name: Correction
+description: A wrong number, outdated spec, typo or confusing explanation
+title: "[Correction] "
+labels: ["correction"]
+body:
+  - type: input
+    id: where
+    attributes:
+      label: Where
+      description: Chapter and section, figure or page number
+      placeholder: "Ch. 5, §5.2 (page 4)"
+    validations:
+      required: true
+  - type: textarea
+    id: what
+    attributes:
+      label: What's wrong
+      description: Quote the text if you can
+    validations:
+      required: true
+  - type: textarea
+    id: fix
+    attributes:
+      label: Suggested fix
+  - type: input
+    id: source
+    attributes:
+      label: Source
+      description: Paper, vendor spec or benchmark that supports the fix (for factual changes)

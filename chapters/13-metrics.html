@@ -1,0 +1,384 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Measuring Performance — The Inference Engineer</title>
+<meta name="description" content="TTFT, TPOT, throughput, goodput, percentiles and honest benchmarking.">
+<meta property="og:type" content="book">
+<meta property="og:site_name" content="The Inference Engineer">
+<meta property="og:title" content="Measuring Performance — The Inference Engineer">
+<meta property="og:description" content="TTFT, TPOT, throughput, goodput, percentiles and honest benchmarking.">
+<meta property="og:url" content="https://narendraio.github.io/inference-engineer/chapters/13-metrics.html">
+<meta property="og:image" content="https://narendraio.github.io/inference-engineer/assets/og.jpg">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta name="twitter:card" content="summary_large_image">
+<script>try{var t=localStorage.getItem('ieb-theme');if(t==='light'||t==='dark')document.documentElement.dataset.theme=t}catch(e){}</script>
+<link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=EB+Garamond:ital,wght@0,400;0,500;0,600;0,700;1,400;1,500;1,600&family=Inter:wght@400;500;600&family=IBM+Plex+Mono:wght@400;500;600&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="../assets/book.css">
+</head>
+<body data-root="../" data-chapter="13">
+<main class="main"><article class="content">
+
+<header class="chapter-hero">
+  <div class="bignum">13</div>
+  <div class="kicker">Chapter 13 · Scale &amp; Production</div>
+  <h1>Measuring Performance</h1>
+  <p class="lead">"Is it fast?" has no answer until you say fast for whom, at what load, and measured how. This chapter gives you the vocabulary, shows why averages mislead, and explains how to run a benchmark you can trust.</p>
+  <div class="meta"><span>⏱ 22 min read</span><span>▶ 2 interactives</span></div>
+</header>
+
+<div class="objectives">
+  <h4>By the end of this chapter you will</h4>
+  <ul>
+    <li>Define TTFT, TPOT, inter-token latency and end-to-end latency, and connect them with one formula.</li>
+    <li>Tell <b>throughput</b> apart from <b>goodput</b>, and explain why operators care about the second.</li>
+    <li>Read latency percentiles and explain why the tail matters more than the average.</li>
+    <li>Find the "knee" where a server stops keeping up, and design an honest load test.</li>
+  </ul>
+</div>
+
+<h2><span class="sec">13.1</span>What the user feels</h2>
+<p>A streaming LLM response has two visible phases, and they map exactly onto prefill and decode from Chapter 4. First the user waits for <em>anything</em> to appear; then they watch text arrive at some pace. We measure each separately.</p>
+<ul>
+  <li><b>Time to first token (TTFT)</b>: from the moment the request is sent to the moment the first token arrives. It includes time spent waiting in the queue, the prefill, and the network.</li>
+  <li><b>Inter-token latency (ITL)</b>: the gap between two consecutive tokens. Every request produces a whole distribution of these gaps.</li>
+  <li><b>Time per output token (TPOT)</b>: the average gap for one request, i.e. the time after the first token divided by the number of tokens after the first. It is the reciprocal of the "tokens per second" a user sees.</li>
+  <li><b>End-to-end latency (E2E)</b>: from request sent to last token received.</li>
+</ul>
+<div class="formula">E2E latency = <span class="v">TTFT</span> + (output tokens − 1) × <span class="v">TPOT</span><small>A 300-token answer with TTFT 0.4 s and TPOT 25 ms takes 0.4 + 299 × 0.025 ≈ 7.9 s.</small></div>
+<p>The formula shows which number dominates for which job. For short answers, TTFT is most of the wait. For long answers, TPOT is. A coding assistant completing one line lives and dies by TTFT; a report writer producing 2,000 tokens is judged almost entirely on TPOT.</p>
+
+<div class="callout analogy">
+  <div class="tag">◆ Analogy</div>
+  <p>A restaurant. TTFT is how long until the first plate reaches the table, and that includes the wait for a free table, not just the cooking. TPOT is the pace of the courses after that. A restaurant can be quick to serve the bread and slow with everything else, or the reverse, and diners notice both.</p>
+</div>
+
+<div class="callout example">
+  <div class="tag">● Real world · typical targets</div>
+  <p>People read roughly 4–5 words a second, which is about 5–7 tokens a second. Streaming much faster than that already feels instant, so many chat products aim for a TPOT around 30–50 ms (20–30 tokens/s) and a TTFT under about a second at the 90th or 99th percentile. Code completion wants TTFT in the low hundreds of milliseconds. Offline batch jobs ignore both and care only about cost per token. Treat these as starting points: your product decides the real targets.</p>
+</div>
+
+<h2><span class="sec">13.2</span>What the operator pays for</h2>
+<p>From the server's side, the question is how much work the hardware gets through.</p>
+<ul>
+  <li><b>Throughput</b>: output tokens per second (or requests per second) across all users. This sets cost: a GPU-hour divided by the tokens it produced is your price per token (Chapter 15).</li>
+  <li><b>Concurrency</b>: how many requests are in flight at once. By Little's law, concurrency = throughput (requests/s) × E2E latency (s).</li>
+</ul>
+<p>Throughput and latency pull against each other. Chapter 7 showed why: bigger batches share each weight read across more users, so throughput rises, but every step gets longer, so each user's TPOT gets worse. Push the load high enough and requests start queueing, and TTFT explodes.</p>
+<p>So raw throughput is a trap. A server can post a record tokens-per-second number while every user waits ten seconds for the first word. The useful number is <b>goodput</b>: the rate of requests that finished <em>within their latency targets</em> (their SLOs, or service-level objectives).</p>
+<div class="formula">goodput = <span class="v">requests per second that met every SLO</span><small>e.g. "TTFT ≤ 2 s and TPOT ≤ 50 ms". A request that missed either target counts as zero.</small></div>
+
+<div class="callout insight">
+  <div class="tag">★ Key idea</div>
+  <p>Never quote a throughput number without the latency it was measured at, and never quote a latency without the load. Each number is meaningless alone. Goodput folds both into one figure, which is why serving research increasingly reports it.</p>
+</div>
+
+<h2><span class="sec">13.3</span>The knee: latency versus load</h2>
+<p>Below is a small simulated server with continuous batching and chunked prefill (Chapter 7): up to 64 sequences at a time, a 2,048-token budget per step, prompts around 700 tokens and answers around 250 tokens. Drag the arrival rate and watch what happens to the distribution of TTFT.</p>
+
+<div class="figure wide">
+  <div class="fig-head"><span class="label">FIG 13.1</span><span class="title">Latency, throughput and goodput as load rises</span><span class="badge">interactive</span></div>
+  <div class="controls" style="border-top:0;border-bottom:1px solid var(--line)">
+    <div class="slider"><div class="row"><span>Arrival rate (requests / s)</span><b id="kn-l-v"></b></div><input type="range" id="kn-l" min="0.5" max="10" step="0.5" value="4"></div>
+    <span style="font-size:13px">SLO</span><div class="seg" id="kn-slo"><button data-v="chat" class="on">Chat: TTFT ≤ 2 s, TPOT ≤ 50 ms</button><button data-v="strict">Strict: TTFT ≤ 0.5 s, TPOT ≤ 30 ms</button></div>
+  </div>
+  <div class="stage"><canvas id="kn"></canvas></div>
+  <div class="readout" id="kn-read"></div>
+  <div class="caption"><b>Left:</b> median (p50) and 99th-percentile (p99) TTFT at each arrival rate. <b>Right:</b> the distribution of TTFT at the rate you picked. At low load, TTFT is just prefill time. Near capacity, requests start waiting in the queue: p99 lifts off first, then the median follows, and past the knee latency grows without bound while throughput stops rising. The simulation uses illustrative step costs, not a specific GPU.</div>
+</div>
+
+<p>Three things to notice. First, latency is flat for a long time and then turns sharply upward: that bend is the <b>knee</b>, and you want to run comfortably to the left of it. Second, the p99 bends before the median does, so a dashboard showing only averages finds out late. Third, past the knee throughput stops growing, but goodput <em>falls</em>, because the server is working flat out on requests that are already too late.</p>
+
+<h2><span class="sec">13.4</span>Why averages lie</h2>
+<p>Latency distributions have long right tails: most requests are quick, a few are very slow (a long prompt, an unlucky queue position, a preemption). The mean gets dragged around by those few and describes nobody. Percentiles describe real users: the <b>p50</b> is what a typical request sees, and the <b>p99</b> is what one request in a hundred is at least as slow as.</p>
+<p>The tail matters more than it looks, because real systems <b>fan out</b>. One page load, one agent step or one retrieval pipeline may make many model calls, and the user waits for the slowest. If each call independently has a 1% chance of hitting p99, a request that makes <i>N</i> calls hits it with probability 1 − 0.99<sup>N</sup>.</p>
+
+<div class="figure wide">
+  <div class="fig-head"><span class="label">FIG 13.2</span><span class="title">Percentiles, and what fan-out does to the tail</span><span class="badge">interactive</span></div>
+  <div class="controls" style="border-top:0;border-bottom:1px solid var(--line)">
+    <div class="slider"><div class="row"><span>Model calls per user request</span><b id="fo-n-v"></b></div><input type="range" id="fo-n" min="1" max="100" step="1" value="10"></div>
+  </div>
+  <div class="stage"><canvas id="fo"></canvas></div>
+  <div class="caption"><b>Top:</b> 200 request latencies from a skewed distribution, with the mean and the p50, p90 and p99 marked. A few slow requests drag the mean well to the right of the median. <b>Bottom:</b> 100 user requests, each fanning out into the number of model calls you choose; red ones waited on at least one p99 call. With 10 calls, about one in ten users sees the tail; with 100 calls, most do.</div>
+</div>
+
+<div class="table-wrap"><table>
+  <tr><th>Metric</th><th>Measured from → to</th><th>Driven mostly by</th></tr>
+  <tr><td>TTFT</td><td>request sent → first token</td><td>queueing, prefill length, chunk budget</td></tr>
+  <tr><td>ITL / TPOT</td><td>token → next token</td><td>batch size, model size, memory bandwidth</td></tr>
+  <tr><td>E2E latency</td><td>request sent → last token</td><td>TTFT + output length × TPOT</td></tr>
+  <tr><td>Throughput</td><td>tokens or requests per second, all users</td><td>batch size, hardware, engine</td></tr>
+  <tr><td>Goodput</td><td>requests per second that met the SLOs</td><td>all of the above, at your real traffic</td></tr>
+</table></div>
+
+<h2><span class="sec">13.5</span>Benchmarking honestly</h2>
+<p>Most misleading LLM benchmarks are not dishonest; they just measure an easier problem than production. The usual mistakes:</p>
+<ul>
+  <li><b>Unrealistic lengths.</b> Fixed 128-token prompts and 128-token answers flatter every engine. Use the distribution of prompt and output lengths from your real traffic, because long prompts are what create queueing and stalls.</li>
+  <li><b>Closed-loop load.</b> A load generator with 32 "users" that each wait for a reply before sending the next request slows down whenever the server does, so the queue never builds and the tail is hidden. Real users don't wait for each other. Use an <b>open-loop</b> generator that sends requests on a schedule (for example Poisson arrivals at a fixed rate), whatever the server is doing.</li>
+  <li><b>No load sweep.</b> One load level is one point on the curve in Fig 13.1. Sweep the arrival rate and report where the knee is.</li>
+  <li><b>Averages only.</b> Report p50, p90 and p99 for TTFT and TPOT, at each load level.</li>
+  <li><b>Measuring in the wrong place.</b> Measure at the client, including the network and the queue, since that's what users feel. Server-side timers that start after a request leaves the queue miss the most important part of TTFT.</li>
+  <li><b>No warm-up.</b> The first requests pay for compilation, CUDA-graph capture and cold caches. Discard a warm-up period.</li>
+  <li><b>Prefix-cache luck.</b> Repeating the same prompt hits the prefix cache (Chapter 8) and makes prefill look free. Use varied prompts unless shared prefixes are what you're testing.</li>
+</ul>
+
+<div class="callout warn">
+  <div class="tag">▲ Watch out · coordinated omission</div>
+  <p>When a closed-loop client stalls waiting for a slow reply, it also stops <em>sending</em>, so the requests that would have queued behind the slow one are never measured. The result under-reports tail latency, sometimes by orders of magnitude. If a benchmark's p99 barely moves as you raise load, suspect this first.</p>
+</div>
+
+<p>Here is a minimal open-loop benchmark for any OpenAI-compatible server (vLLM, SGLang, TGI and others expose one). It sends requests at Poisson-distributed times without waiting for replies, timestamps every streamed chunk, and reports percentiles. Serving engines also ship their own, more complete benchmark tools; use those for serious work, but it helps to know what they compute.</p>
+<pre data-title="python · open_loop_bench.py"><code class="py">
+import asyncio, random, time
+import numpy as np
+from openai import AsyncOpenAI
+
+client = AsyncOpenAI(base_url="http://localhost:8000/v1", api_key="unused")
+MODEL = "meta-llama/Llama-3.1-8B-Instruct"
+
+async def one_request(prompt, max_tokens, results):
+    t0 = time.perf_counter()                       # start the clock BEFORE queueing
+    stamps = []
+    stream = await client.chat.completions.create(
+        model=MODEL, max_tokens=max_tokens, stream=True,
+        messages=[{"role": "user", "content": prompt}])
+    async for chunk in stream:
+        if chunk.choices and chunk.choices[0].delta.content:
+            stamps.append(time.perf_counter())     # roughly one chunk per token
+    if len(stamps) > 1:
+        results.append({
+            "ttft": stamps[0] - t0,
+            "tpot": (stamps[-1] - stamps[0]) / (len(stamps) - 1),
+            "e2e":  stamps[-1] - t0,
+        })
+
+async def open_loop(prompts, rate_per_s, duration_s=120):
+    results, tasks = [], []
+    end = time.perf_counter() + duration_s
+    while time.perf_counter() &lt; end:
+        p, n = random.choice(prompts)             # real prompts + real output lengths
+        tasks.append(asyncio.create_task(one_request(p, n, results)))
+        await asyncio.sleep(random.expovariate(rate_per_s))   # don't wait for replies
+    await asyncio.gather(*tasks)
+    return results
+
+def report(results, rate):
+    print(f"rate {rate} req/s, {len(results)} requests")
+    for k in ("ttft", "tpot", "e2e"):
+        v = np.array([r[k] for r in results])
+        p50, p90, p99 = np.percentile(v, [50, 90, 99])
+        print(f"  {k:4s}  p50 {p50:.3f}s   p90 {p90:.3f}s   p99 {p99:.3f}s")
+
+# Sweep the load to find the knee:
+# for rate in (1, 2, 4, 6, 8):
+#     report(asyncio.run(open_loop(PROMPTS, rate)), rate)
+</code></pre>
+
+<div class="takeaways">
+  <h3>Key takeaways</h3>
+  <ul>
+    <li>Users feel <b>TTFT</b> (queue + prefill) and <b>TPOT</b> (decode pace); E2E ≈ TTFT + output tokens × TPOT.</li>
+    <li>Throughput sets cost, but <b>goodput</b> (requests per second that met their SLOs) is what matters.</li>
+    <li>Latency stays flat, then bends sharply at the <b>knee</b>; p99 bends first. Run well left of it.</li>
+    <li>Report <b>percentiles</b>, not means. Fan-out makes the tail the common case.</li>
+    <li>Benchmark with real length distributions, an <b>open-loop</b> load generator, a load sweep, and client-side timing.</li>
+  </ul>
+</div>
+
+<div class="quiz-block">
+  <h3>Check yourself</h3>
+  <div class="quiz" data-answer="1">
+    <div class="q">1. A request has TTFT 0.5 s, TPOT 40 ms and produces 501 tokens. About how long is the end-to-end latency?</div>
+    <div class="opts"><button>0.54 s</button><button>20.5 s</button><button>40 s</button><button>2 s</button></div>
+    <div class="explain">0.5 + 500 × 0.040 = 20.5 s. For long answers, TPOT dominates.</div>
+  </div>
+  <div class="quiz" data-answer="3">
+    <div class="q">2. Raising the arrival rate past the knee usually…</div>
+    <div class="opts"><button>Raises throughput and goodput together</button><button>Lowers TTFT because batches are fuller</button><button>Has no effect on p99</button><button>Leaves throughput flat while goodput falls and TTFT keeps growing</button></div>
+    <div class="explain">The server is saturated: extra requests only wait longer in the queue, so more of them miss their SLOs.</div>
+  </div>
+  <div class="quiz" data-answer="0">
+    <div class="q">3. A benchmark uses 32 simulated users that each wait for a reply before sending again. Its p99 barely changes as load rises. Most likely…</div>
+    <div class="opts"><button>Closed-loop load is hiding the queue (coordinated omission)</button><button>The server has no tail latency</button><button>The prompts are too long</button><button>The prefix cache is disabled</button></div>
+    <div class="explain">A closed-loop client backs off when the server slows down, so the requests that would have queued are never sent or measured.</div>
+  </div>
+</div>
+
+<nav id="chapter-nav"></nav>
+</article></main>
+<script src="../assets/book.js"></script>
+<script>
+/* ---------------- FIG 13.1: the knee ---------------- */
+(function () {
+  const MAXSEQ = 64, BUDGET = 2048, BASE = 18, PER_SEQ = 0.18, PER_PRE = 0.03; // step cost model, ms
+  const N = 500, WARM = 50;
+  const pct = (arr, p) => { if (!arr.length) return 0; const s = [...arr].sort((a, b) => a - b); return s[Math.min(s.length - 1, Math.floor(p / 100 * s.length))]; };
+
+  function simulate(lambda) {
+    const rnd = Book.rng(1234);
+    const gauss = () => Math.sqrt(-2 * Math.log(1 - rnd())) * Math.cos(2 * Math.PI * rnd());
+    const reqs = [];
+    let t = 0;
+    for (let i = 0; i < N; i++) {
+      t += -Math.log(1 - rnd()) / lambda;
+      reqs.push({ a: t * 1000, p: Book.clamp(Math.round(Math.exp(6.6 + 0.6 * gauss())), 64, 4096), o: Book.clamp(Math.round(Math.exp(5.3 + 0.7 * gauss())), 16, 1500), pre: 0, done: 0, first: -1, end: -1 });
+    }
+    let now = 0, next = 0, waiting = [], running = [];
+    while (next < N || waiting.length || running.length) {
+      while (next < N && reqs[next].a <= now) waiting.push(reqs[next++]);
+      if (!waiting.length && !running.length) { now = reqs[next].a; continue; }
+      while (waiting.length && running.length < MAXSEQ) running.push(waiting.shift());
+      let dec = 0;
+      running.forEach((r) => { if (r.pre >= r.p) dec++; });
+      let budget = BUDGET - dec, preTok = 0;
+      const chunks = [];
+      for (const r of running) if (r.pre < r.p && budget > 0) { const c = Math.min(budget, r.p - r.pre); chunks.push([r, c]); budget -= c; preTok += c; }
+      now += BASE + PER_SEQ * dec + PER_PRE * preTok;
+      running.forEach((r) => { if (r.pre >= r.p) { r.done++; if (r.done >= r.o) r.end = now; } });
+      chunks.forEach(([r, c]) => { r.pre += c; if (r.pre >= r.p) { r.first = now; r.done = 1; if (r.done >= r.o) r.end = now; } });
+      running = running.filter((r) => r.end < 0);
+      if (now > 4e6) break;
+    }
+    const m = reqs.slice(WARM).filter((r) => r.end > 0);
+    const ttft = m.map((r) => (r.first - r.a) / 1000);
+    const tpot = m.map((r) => (r.o > 1 ? (r.end - r.first) / (r.o - 1) : 0));
+    const span = (Math.max(...m.map((r) => r.end)) - m[0].a) / 1000;
+    const toks = m.reduce((a, r) => a + r.o, 0);
+    return { lambda, m, ttft, tpot, span, tokps: toks / span, rps: m.length / span,
+      t50: pct(ttft, 50), t99: pct(ttft, 99), p50: pct(tpot, 50), p99: pct(tpot, 99) };
+  }
+
+  const RATES = [];
+  for (let l = 0.5; l <= 10.001; l += 0.5) RATES.push(Math.round(l * 2) / 2);
+  const cache = {};
+  const get = (l) => cache[l] || (cache[l] = simulate(l));
+  const SLO = { chat: { ttft: 2, tpot: 50 }, strict: { ttft: 0.5, tpot: 30 } };
+  let lam = 4, slo = "chat";
+  const rd = document.getElementById("kn-read");
+
+  const kn = Book.canvas(document.getElementById("kn"), {
+    animate: false,
+    height: (w) => (w < 600 ? 520 : 290),
+    draw(ctx, w, h) {
+      const C = Book.colors(), cur = get(lam), S = SLO[slo];
+      const stacked = w < 600;
+      const A = stacked ? { x: 46, y: 22, w: w - 62, h: 200 } : { x: 46, y: 22, w: w * 0.5 - 70, h: h - 64 };
+      const B = stacked ? { x: 20, y: 290, w: w - 36, h: 180 } : { x: w * 0.5 + 10, y: 22, w: w * 0.5 - 26, h: h - 64 };
+      const YMAX = 8;
+
+      // --- panel A: p50 / p99 TTFT vs load
+      const X = (l) => A.x + A.w * (l / 10), Y = (v) => A.y + A.h - A.h * Math.min(v, YMAX) / YMAX;
+      Book.line(ctx, A.x, A.y + A.h, A.x + A.w, A.y + A.h, C.line2);
+      Book.line(ctx, A.x, A.y, A.x, A.y + A.h, C.line2);
+      for (let v = 0; v <= YMAX; v += 2) { Book.text(ctx, v + " s", A.x - 6, Y(v), { size: 10.5, color: C.muted, align: "right" }); if (v) Book.line(ctx, A.x, Y(v), A.x + A.w, Y(v), Book.alpha(C.line2, 0.4)); }
+      for (let l = 0; l <= 10; l += 2) Book.text(ctx, "" + l, X(l), A.y + A.h + 13, { size: 10.5, color: C.muted, align: "center" });
+      Book.text(ctx, "arrival rate (req/s) →", A.x + A.w, A.y + A.h + 30, { size: 10.5, color: C.muted, align: "right" });
+      Book.text(ctx, "TTFT vs. load", A.x, A.y - 10, { size: 12.5, weight: 600, serif: true });
+      Book.line(ctx, A.x, Y(S.ttft), A.x + A.w, Y(S.ttft), Book.alpha(C.amber, 0.9), 1.2, [5, 4]);
+      Book.text(ctx, "SLO", A.x + A.w - 2, Y(S.ttft) - 8, { size: 10.5, color: C.amber, align: "right", weight: 600 });
+      [["t50", C.teal, "p50"], ["t99", C.indigo, "p99"]].forEach(([k, col, lab]) => {
+        ctx.beginPath();
+        RATES.forEach((l, i) => { const p = get(l)[k]; i ? ctx.lineTo(X(l), Y(p)) : ctx.moveTo(X(l), Y(p)); });
+        ctx.strokeStyle = col; ctx.lineWidth = 2.2; ctx.stroke();
+        const last = RATES.find((l) => get(l)[k] >= YMAX) || 10;
+        Book.text(ctx, lab, Math.min(X(last), A.x + A.w) - 4, Y(get(last)[k]) + (k === "t99" ? -10 : 12), { size: 11, color: col, weight: 700, align: "right" });
+      });
+      Book.line(ctx, X(lam), A.y, X(lam), A.y + A.h, Book.alpha(C.ink, 0.55), 1, [3, 3]);
+      ctx.fillStyle = C.teal; ctx.beginPath(); ctx.arc(X(lam), Y(cur.t50), 4, 0, 7); ctx.fill();
+      ctx.fillStyle = C.indigo; ctx.beginPath(); ctx.arc(X(lam), Y(cur.t99), 4, 0, 7); ctx.fill();
+
+      // --- panel B: TTFT histogram at current load
+      const hiRaw = Math.max(cur.t99 * 1.25, 0.6);
+      const hi = hiRaw < 2 ? Math.ceil(hiRaw * 4) / 4 : Math.ceil(hiRaw);
+      const BINS = 30, counts = new Array(BINS).fill(0);
+      cur.ttft.forEach((v) => counts[Math.min(BINS - 1, Math.floor(v / hi * BINS))]++);
+      const cmax = Math.max(...counts);
+      const bw = B.w / BINS, BY = B.y + B.h;
+      Book.text(ctx, "TTFT distribution at " + lam + " req/s", B.x, B.y - 10, { size: 12.5, weight: 600, serif: true });
+      counts.forEach((c, i) => {
+        const v = (i + 0.5) / BINS * hi, ok = v <= S.ttft;
+        const hh = (B.h - 26) * c / cmax;
+        Book.box(ctx, B.x + i * bw + 1, BY - hh, bw - 2, hh, 1.5, Book.alpha(ok ? C.teal : C.red, ok ? 0.7 : 0.6));
+      });
+      Book.line(ctx, B.x, BY, B.x + B.w, BY, C.line2);
+      const XB = (v) => B.x + B.w * Math.min(v, hi) / hi;
+      for (let k = 0; k <= 4; k++) { const v = hi * k / 4; Book.text(ctx, (v < 10 ? v.toFixed(v < 2 ? 2 : 1) : v.toFixed(0)) + " s", XB(v), BY + 13, { size: 10.5, color: C.muted, align: "center" }); }
+      const mean = cur.ttft.reduce((a, b) => a + b, 0) / cur.ttft.length;
+      [["mean", mean, C.amber, 10], ["p50", cur.t50, C.teal, 24], ["p99", cur.t99, C.indigo, 38]].forEach(([lab, v, col, dy]) => {
+        Book.line(ctx, XB(v), B.y + 4, XB(v), BY, col, 1.5, [4, 3]);
+        Book.text(ctx, lab, XB(v) + 4, B.y + dy, { size: 10.5, color: col, weight: 700 });
+      });
+
+      // --- readout
+      const good = cur.m.filter((r, i) => cur.ttft[i] <= S.ttft && cur.tpot[i] <= S.tpot).length;
+      const fmtS = (v) => (v < 1 ? Math.round(v * 1000) + " <small>ms</small>" : v.toFixed(v < 10 ? 2 : 0) + " <small>s</small>");
+      rd.innerHTML = [
+        ["Throughput", Math.round(cur.tokps).toLocaleString() + " <small>tok/s</small>"],
+        ["Completed", cur.rps.toFixed(2) + " <small>req/s</small>"],
+        ["TTFT p50 / p99", fmtS(cur.t50) + " / " + fmtS(cur.t99)],
+        ["TPOT p50 / p99", Math.round(cur.p50) + " / " + Math.round(cur.p99) + " <small>ms</small>"],
+        ["Goodput", (good / cur.span).toFixed(2) + " <small>req/s · " + Math.round(100 * good / cur.m.length) + "% in SLO</small>"],
+      ].map(([k, v]) => '<div class="stat"><div class="k">' + k + '</div><div class="v">' + v + "</div></div>").join("");
+    },
+  });
+  Book.slider("kn-l", "kn-l-v", (v) => v.toFixed(1), (v) => { lam = Math.round(v * 2) / 2; kn.redraw(); });
+  Book.seg(document.getElementById("kn-slo"), (v) => { slo = v; kn.redraw(); });
+})();
+
+/* ---------------- FIG 13.2: percentiles & fan-out ---------------- */
+(function () {
+  const rnd = Book.rng(99);
+  const gauss = () => Math.sqrt(-2 * Math.log(1 - rnd())) * Math.cos(2 * Math.PI * rnd());
+  const lat = [];
+  for (let i = 0; i < 200; i++) { let v = 400 * Math.exp(0.45 * gauss()); if (rnd() < 0.04) v *= 3 + 3 * rnd(); lat.push(Math.min(v, 4800)); }
+  const sorted = [...lat].sort((a, b) => a - b);
+  const P = (p) => sorted[Math.min(sorted.length - 1, Math.floor(p / 100 * sorted.length))];
+  const mean = lat.reduce((a, b) => a + b, 0) / lat.length;
+  const jitter = lat.map(() => rnd());
+  let n = 10;
+
+  const userDraw = Array.from({ length: 100 }, () => rnd());   // fixed draws: more calls -> more red, never fewer
+  const fo = Book.canvas(document.getElementById("fo"), {
+    animate: false,
+    height: (w) => (w < 600 ? 400 : 330),
+    draw(ctx, w, h) {
+      const C = Book.colors();
+      const L = 20, R = w - 20, HI = 3000, X = (v) => L + (R - L) * Math.min(v, HI) / HI;
+      const top = 70, band = 70;
+      Book.text(ctx, "200 request latencies", L, 14, { size: 12.5, weight: 600, serif: true });
+      [["p50", P(50), C.teal], ["mean", mean, C.ink2], ["p90", P(90), C.amber], ["p99", P(99), C.indigo]].forEach(([lab, v, col], i) => {
+        const ly = 32 + i * 9;
+        Book.line(ctx, X(v), ly + 4, X(v), top + band, col, 1.3, [4, 3]);
+        Book.text(ctx, lab + " " + Math.round(v) + " ms", X(v) + 4, ly, { size: 10.5, color: col, weight: 700 });
+      });
+      lat.forEach((v, i) => {
+        ctx.fillStyle = Book.alpha(v > P(99) ? C.indigo : v > P(90) ? C.amber : C.teal, 0.75);
+        ctx.beginPath(); ctx.arc(X(v), top + 6 + jitter[i] * (band - 12), 3, 0, 7); ctx.fill();
+      });
+      Book.line(ctx, L, top + band, R, top + band, C.line2);
+      for (let v = 0; v <= HI; v += 500) Book.text(ctx, v + (v ? "" : " ms"), X(v), top + band + 13, { size: 10.5, color: C.muted, align: v ? "center" : "left" });
+
+      // fan-out: 100 user requests, each making n calls
+      const y0 = top + band + 46;
+      const prob = 1 - Math.pow(0.99, n);
+      const hit = userDraw.filter((u) => u < prob).length;
+      Book.text(ctx, "100 user requests, " + n + (n === 1 ? " model call" : " model calls") + " each", L, y0, { size: 12.5, weight: 600, serif: true });
+      Book.text(ctx, hit + " waited on a p99 call (expected " + Math.round(prob * 100) + "%)", R, y0, { size: 12.5, weight: 700, mono: true, align: "right", color: prob > 0.5 ? C.red : prob > 0.2 ? C.amber : C.green });
+      const per = w < 600 ? 20 : 25, cell = Math.min(16, (R - L) / per - 4);
+      userDraw.forEach((u, i) => {
+        const cx = L + (i % per) * (cell + 4), cy = y0 + 16 + Math.floor(i / per) * (cell + 4);
+        const slow = u < prob;
+        Book.box(ctx, cx, cy, cell, cell, 3, Book.alpha(slow ? C.red : C.teal, slow ? 0.8 : 0.3));
+      });
+      Book.text(ctx, "Each call has a 1% chance of being a p99 call, and a user request is as slow as its slowest call:  1 − 0.99^" + n + " = " + prob.toFixed(3), L, h - 12, { size: 11, color: C.muted });
+    },
+  });
+  Book.slider("fo-n", "fo-n-v", (v) => String(v), (v) => { n = v; fo.redraw(); });
+})();
+</script>
+</body>
+</html>
