@@ -7,7 +7,7 @@ Thanks for helping improve *The Inference Engineer*.
 - **Corrections:** a wrong number, an outdated hardware spec, a typo, or a confusing sentence.
 - **Clarity:** a better analogy, a worked example, or a quiz question.
 - **Figures:** a new animation or calculator for an idea that's hard to picture.
-- **Chapters 14–16:** serving systems, cost & capacity, and the production playbook are still to be written. Open an issue first so we can agree on an outline.
+- **Chapters 15–16:** cost & capacity and the production playbook are still to be written. Open an issue first so we can agree on an outline.
 
 ## Working on it
 

@@ -1,0 +1,390 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Serving Systems &amp; Architecture — The Inference Engineer</title>
+<meta name="description" content="Inside vLLM-style engines, routers, prefix-aware load balancing, disaggregation.">
+<meta property="og:type" content="book">
+<meta property="og:site_name" content="The Inference Engineer">
+<meta property="og:title" content="Serving Systems &amp; Architecture — The Inference Engineer">
+<meta property="og:description" content="Inside vLLM-style engines, routers, prefix-aware load balancing, disaggregation.">
+<meta property="og:url" content="https://narendraio.github.io/inference-engineer/chapters/14-serving-systems.html">
+<meta property="og:image" content="https://narendraio.github.io/inference-engineer/assets/og.jpg">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta name="twitter:card" content="summary_large_image">
+<script>try{var t=localStorage.getItem('ieb-theme');if(t==='light'||t==='dark')document.documentElement.dataset.theme=t}catch(e){}</script>
+<link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=EB+Garamond:ital,wght@0,400;0,500;0,600;0,700;1,400;1,500;1,600&family=Inter:wght@400;500;600&family=IBM+Plex+Mono:wght@400;500;600&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="../assets/book.css">
+</head>
+<body data-root="../" data-chapter="14">
+<main class="main"><article class="content">
+
+<header class="chapter-hero">
+  <div class="bignum">14</div>
+  <div class="kicker">Chapter 14 · Scale &amp; Production</div>
+  <h1>Serving Systems &amp; Architecture</h1>
+  <p class="lead">Every technique in this book lives somewhere in a running system. This chapter assembles them: what happens to a request from the moment it reaches your server, how one engine is organised inside, and how a fleet of engines is put together.</p>
+  <div class="meta"><span>⏱ 24 min read</span><span>▶ 2 interactives</span></div>
+</header>
+
+<div class="objectives">
+  <h4>By the end of this chapter you will</h4>
+  <ul>
+    <li>Trace a request through the layers of a serving stack, and know what each layer is for.</li>
+    <li>Describe the main loop of an inference engine: schedule, run, sample, stream.</li>
+    <li>Explain why routing across replicas should be <b>prefix-aware</b>, not just load-aware.</li>
+    <li>Weigh <b>disaggregated</b> prefill and decode against a single combined pool.</li>
+  </ul>
+</div>
+
+<h2><span class="sec">14.1</span>The layers of a serving stack</h2>
+<p>A production LLM service is a stack of a few distinct parts. They are often drawn as one box labelled "the model server", but they scale, fail and get tuned separately, so it pays to keep them apart in your head.</p>
+<ul>
+  <li><b>API server.</b> Speaks HTTP to clients, usually in the OpenAI-compatible format. It checks authentication and rate limits, applies the chat template, tokenizes the prompt, and streams tokens back as they are produced.</li>
+  <li><b>Request router.</b> Sits in front of many copies of the engine, called <b>replicas</b>, and picks one for each request. This is where most fleet-level wins and losses happen (§14.4).</li>
+  <li><b>Engine.</b> The heart of the system, one per replica. Its <b>scheduler</b> decides which sequences run in each step (Chapter 7) and its <b>KV-cache manager</b> hands out memory blocks (Chapter 8).</li>
+  <li><b>Workers.</b> One process per GPU that holds a shard of the weights and runs the forward pass. With tensor parallelism (Chapter 12), one engine drives several workers in lockstep.</li>
+</ul>
+
+<div class="figure wide">
+  <div class="fig-head"><span class="label">FIG 14.1</span><span class="title">One request's trip through the stack</span><span class="badge">animated</span></div>
+  <div class="stage"><canvas id="st"></canvas></div>
+  <div class="controls">
+    <button class="btn" id="st-toggle">⏸ Pause</button>
+    <div class="legend"><span><i style="background:var(--accent)"></i>request</span><span><i style="background:var(--teal)"></i>streamed tokens</span></div>
+  </div>
+  <div class="caption"><b>The request travels down through the layers once; tokens come back many times.</b> The prompt is tokenized once, routed once and prefilled once. After that the engine runs a decode step for every token, and each one is detokenized and pushed to the client immediately as a server-sent event. The highlighted box is the stage the caption under the diagram describes.</div>
+</div>
+
+<div class="callout analogy">
+  <div class="tag">◆ Analogy</div>
+  <p>A busy restaurant again. The API server is the front desk, which takes the booking and checks the reservation. The router is the host deciding which section to seat you in. The engine is the head chef calling out which dishes go on the stove next. The workers are the cooks at the burners. Each can be the bottleneck on a given night, and each is fixed differently.</p>
+</div>
+
+<h2><span class="sec">14.2</span>Inside an engine: the step loop</h2>
+<p>An engine is a loop that runs as fast as it can, one <b>step</b> at a time. Each step does four things: the scheduler picks which sequences to run and how many tokens each gets; the workers run one forward pass over that batch; the sampler turns each sequence's logits into a token; and the new tokens are detokenized and streamed out. Finished sequences free their KV blocks, and new requests are admitted in the next step.</p>
+<p>Here is that loop, simplified. Everything in it has appeared in an earlier chapter; this is how the pieces fit together.</p>
+<pre data-title="python · engine_loop.py (simplified)"><code class="py">
+from collections import deque
+
+class Engine:
+    def __init__(self, model, tokenizer, kv_blocks):
+        self.model, self.tok = model, tokenizer
+        self.kv = BlockAllocator(kv_blocks)         # paged KV cache (Chapter 8)
+        self.waiting, self.running = deque(), []
+
+    def add_request(self, req):                     # called by the API server
+        req.prompt_ids = self.tok.encode(req.prompt)
+        self.waiting.append(req)
+
+    def step(self):                                 # called in a tight loop
+        batch = self.schedule()
+        logits = self.model.forward(batch)          # ONE pass: prefill chunks + decodes together
+        for req, token in sample(logits, batch.sampling):
+            req.output_ids.append(token)
+            req.stream.send(self.tok.decode_incremental(req, token))   # stream it right away
+            if token == self.tok.eos_id or len(req.output_ids) >= req.max_tokens:
+                self.running.remove(req)
+                self.kv.free(req)                   # its blocks go to the next request
+
+    def schedule(self):
+        batch, budget = Batch(), MAX_TOKENS_PER_STEP
+        for req in list(self.running):              # 1) everyone already decoding gets a token
+            if not self.kv.can_append(req):
+                self.preempt(req)                   # out of KV memory: evict, retry later
+                continue
+            batch.add_decode(req)
+            budget -= 1
+        while self.waiting and budget > 0:          # 2) then spend what's left on prompts
+            req = self.waiting[0]
+            n = min(budget, req.prompt_tokens_left)
+            if not self.kv.can_allocate(req, n):
+                break
+            batch.add_prefill_chunk(req, n)         # chunked prefill (Chapter 7)
+            budget -= n
+            if n &lt; req.prompt_tokens_left:
+                break                               # rest of this prompt goes next step
+            self.running.append(self.waiting.popleft())
+        return batch
+</code></pre>
+
+<div class="callout insight">
+  <div class="tag">★ Key idea · the CPU is on the critical path</div>
+  <p>A decode step for a mid-sized model can take as little as 10–20 ms on the GPU. If scheduling, preparing inputs, sampling and detokenizing take a few milliseconds of Python on the CPU, that is a large share of every step, and the GPU sits idle while it happens. Modern engines fight this by capturing the forward pass as a CUDA graph, preparing the next step's inputs while the current one runs on the GPU, and moving tokenization and detokenization into separate processes.</p>
+</div>
+
+<h2><span class="sec">14.3</span>Running one engine</h2>
+<p>Open-source engines package the API server, engine and workers into one command. A single replica of a 70-billion-parameter model across four GPUs looks like this:</p>
+<pre data-title="shell · one replica on four GPUs">
+vllm serve meta-llama/Llama-3.1-70B-Instruct \
+    --tensor-parallel-size 4 \
+    --max-num-seqs 256 \
+    --enable-prefix-caching \
+    --port 8000
+</pre>
+<p>That gives you an OpenAI-compatible endpoint, so any client that can call a hosted API can call it. Streaming uses <b>server-sent events</b> (SSE): the HTTP response stays open and the server writes one small <code>data:</code> line per chunk of text. The other major engines expose the same kind of endpoint, which makes it practical to swap engines and compare them with the benchmark from Chapter 13.</p>
+
+<h2><span class="sec">14.4</span>Routing across replicas</h2>
+<p>One engine is rarely enough. A fleet runs many replicas behind a router, and the obvious routing policies come from web serving: <b>round-robin</b> (take turns) or <b>least-loaded</b> (pick the replica with the shortest queue). Both treat replicas as interchangeable. For LLMs they are not.</p>
+<p>Each replica's <b>prefix cache</b> (Chapter 8) holds the KV cache of prompts it has recently seen: a long system prompt, a document a user is asking about, the earlier turns of a conversation. A request whose prefix is already cached on a replica skips most of its prefill there. Send it to a different replica and that work is done again from scratch. With round-robin and four replicas, a conversation's next turn lands on the replica that holds its history only a quarter of the time.</p>
+<p>A <b>prefix-aware router</b> sends requests with the same prefix to the same replica, and falls back to the least-loaded replica only when the preferred one is much busier than the rest. The fallback matters: route purely by prefix and one popular system prompt can bury a single replica while the others sit idle.</p>
+
+<div class="figure wide">
+  <div class="fig-head"><span class="label">FIG 14.2</span><span class="title">Three routers, four replicas, sixteen conversations</span><span class="badge">animated</span></div>
+  <div class="controls" style="border-top:0;border-bottom:1px solid var(--line)">
+    <div class="seg" id="rt-pol"><button data-v="rr">Round-robin</button><button data-v="ll">Least-loaded</button><button data-v="px" class="on">Prefix-aware</button></div>
+    <button class="btn" id="rt-replay">↺ Replay</button>
+  </div>
+  <div class="stage"><canvas id="rt"></canvas></div>
+  <div class="readout" id="rt-read"></div>
+  <div class="caption"><b>Each colour is one conversation</b> with its own long prefix (1,500–3,000 tokens); a few conversations are far more popular than the rest. Each replica can keep six prefixes in its cache. A green ring means the request found its prefix cached and only prefilled its new tokens; red means it paid for the whole prefix. Bars show each replica's queued work. Prefix-aware routing gets most requests to a replica that already has their prefix, which cuts total prefill work and time to first token. Its load limit matters: it spills a request to the least busy replica once the preferred one has about 2,000 more tokens queued. Loosen that limit and popular conversations pile onto one replica, and p99 gets worse than round-robin. The numbers come from a small simulation, not a real fleet.</div>
+</div>
+
+<div class="callout example">
+  <div class="tag">● Real world</div>
+  <p>Cache-aware routing has become a standard part of LLM serving stacks. Open-source routers and serving frameworks route on prefix overlap, and providers of hosted APIs offer discounted pricing for cached input tokens, which only works if repeated prefixes keep landing where they are cached. For chat and agent traffic, where every turn resends the whole conversation, the savings are large.</p>
+</div>
+
+<h2><span class="sec">14.5</span>Disaggregated prefill and decode</h2>
+<p>Chapter 4 showed that prefill and decode want different things: prefill is compute-bound and runs in big bursts, while decode is memory-bound and runs steadily. Chunked prefill (Chapter 7) lets them share a GPU, but they still interfere: a big prefill chunk makes every decode step in that batch slower, and a server tuned for good TPOT wastes compute during prefill.</p>
+<p><b>Disaggregated serving</b> splits them onto separate pools of GPUs. Prefill workers process prompts and produce the KV cache; that cache is transferred over a fast interconnect to a decode worker, which generates the rest of the answer. Research systems such as DistServe and Splitwise (2024) showed this can raise goodput under strict latency targets, and several open-source serving frameworks now support it.</p>
+<div class="table-wrap"><table>
+  <tr><th></th><th>Combined pool</th><th>Disaggregated</th></tr>
+  <tr><td>Interference</td><td>Prefill chunks slow down decodes</td><td>None: each pool does one kind of work</td></tr>
+  <tr><td>Scaling</td><td>One knob: more replicas</td><td>Size prefill and decode pools separately to match traffic</td></tr>
+  <tr><td>Tuning</td><td>One batch size and token budget for both phases</td><td>Tune each pool for its own target: TTFT or TPOT</td></tr>
+  <tr><td>Cost</td><td>Simple; no KV transfer</td><td>KV cache must move between GPUs; needs fast networking</td></tr>
+  <tr><td>Best for</td><td>Small and medium fleets, mixed traffic</td><td>Large fleets with long prompts and strict latency targets</td></tr>
+</table></div>
+
+<div class="callout warn">
+  <div class="tag">▲ Watch out</div>
+  <p>The KV cache for a long prompt is large: from Chapter 5, about 0.13 MB per token for an 8B model, so roughly 1 GB for an 8,000-token prompt. Moving that between machines takes real time and bandwidth. Disaggregation pays off when the network is fast and prompts are long enough that avoiding interference is worth more than the transfer. Measure before you split.</p>
+</div>
+
+<h2><span class="sec">14.6</span>Many models on one fleet</h2>
+<p>Real products rarely serve a single model. A few patterns keep this affordable:</p>
+<ul>
+  <li><b>Many fine-tunes, one base model.</b> If your variants are fine-tuned with LoRA adapters, one engine can hold the base model once and apply a different small adapter per request, even within the same batch. Hundreds of customised models then cost little more than one.</li>
+  <li><b>Model tiers.</b> Route easy requests to a small, cheap model and hard ones to a large model. The router becomes a classifier, and the cost savings can dwarf any kernel optimisation.</li>
+  <li><b>Autoscaling with warm capacity.</b> Loading a large model takes minutes, so scale on queue depth and TTFT trends before users feel it, and keep enough warm replicas to absorb a spike. Chapter 16 covers this in more depth.</li>
+</ul>
+
+<div class="takeaways">
+  <h3>Key takeaways</h3>
+  <ul>
+    <li>A serving stack has layers: <b>API server</b> (HTTP, tokenizing, streaming), <b>router</b>, <b>engine</b> (scheduler + KV-cache manager) and <b>workers</b>.</li>
+    <li>The engine is a loop: schedule → one forward pass → sample → stream, every step. CPU overhead in that loop matters.</li>
+    <li>Round-robin and least-loaded routing throw away prefix-cache hits; <b>prefix-aware</b> routing with a load fallback keeps them.</li>
+    <li><b>Disaggregation</b> removes prefill/decode interference at the cost of moving the KV cache; it suits large fleets with long prompts.</li>
+    <li>LoRA adapters and model tiers let one fleet serve many models cheaply.</li>
+  </ul>
+</div>
+
+<div class="quiz-block">
+  <h3>Check yourself</h3>
+  <div class="quiz" data-answer="2">
+    <div class="q">1. Four replicas sit behind a round-robin router. A user sends the next turn of a long conversation. How likely is it to land on the replica that cached the earlier turns?</div>
+    <div class="opts"><button>Always</button><button>Never</button><button>About one time in four</button><button>Only if the prompt is short</button></div>
+    <div class="explain">Round-robin ignores which replica holds the prefix, so three times out of four the whole history is prefilled again.</div>
+  </div>
+  <div class="quiz" data-answer="1">
+    <div class="q">2. Why does a prefix-aware router still need a load-based fallback?</div>
+    <div class="opts"><button>Prefix caches expire every second</button><button>One very popular prefix would otherwise overload a single replica</button><button>Least-loaded routing has a higher cache hit rate</button><button>Tokenization requires it</button></div>
+    <div class="explain">Pure affinity sends every request with a hot prefix to one place. Bounding the load lets the router spill to an idle replica when needed.</div>
+  </div>
+  <div class="quiz" data-answer="3">
+    <div class="q">3. What is the main extra cost of disaggregating prefill and decode?</div>
+    <div class="opts"><button>Decode becomes compute-bound</button><button>The model must be quantized</button><button>Chunked prefill stops working</button><button>The KV cache has to be transferred from prefill GPUs to decode GPUs</button></div>
+    <div class="explain">Each request's KV cache moves between pools, which needs fast networking and adds latency.</div>
+  </div>
+</div>
+
+<nav id="chapter-nav"></nav>
+</article></main>
+<script src="../assets/book.js"></script>
+<script>
+/* ---------------- FIG 14.1: a request's trip through the stack ---------------- */
+(function () {
+  const STAGES = [
+    ["Client", "app or SDK"],
+    ["API server", "auth · tokenize"],
+    ["Router", "pick a replica"],
+    ["Engine", "schedule · KV"],
+    ["GPU workers", "forward · sample"],
+  ];
+  const STEPS = [
+    [0, 1, "The client sends a chat request over HTTP and keeps the connection open for streaming."],
+    [1, 2, "The API server checks the key and rate limit, applies the chat template and tokenizes the prompt."],
+    [2, 3, "The router picks a replica: ideally one that already has this prompt's prefix in its cache."],
+    [3, 4, "The scheduler admits the request when KV blocks are free and sends prompt chunks to the GPUs (prefill)."],
+  ];
+  const STREAM_CAP = "Each engine step produces one token per sequence; it is detokenized and streamed back as a server-sent event.";
+  const DUR = 1.2, STREAM = 5;
+  const api = Book.canvas(document.getElementById("st"), {
+    height: (w) => (w < 560 ? 300 : 250),
+    draw(ctx, w, h, t) {
+      const C = Book.colors();
+      const n = STAGES.length, padX = 12, gap = w < 560 ? 6 : 14;
+      const bw = (w - 2 * padX - gap * (n - 1)) / n, bh = 62, by = 40;
+      const cx = (i) => padX + i * (bw + gap) + bw / 2;
+      const T = t % (STEPS.length * DUR + STREAM);
+      const inReq = T < STEPS.length * DUR;
+      const k = Math.min(STEPS.length - 1, Math.floor(T / DUR));
+      const active = inReq ? STEPS[k][1] : -1;
+      // lanes
+      const yReq = by + bh + 26, yTok = by + bh + 58;
+      Book.text(ctx, "request →", w - padX, yReq - 10, { size: 10.5, color: C.muted, align: "right" });
+      Book.text(ctx, "← tokens (SSE)", w - padX, yTok + 14, { size: 10.5, color: C.muted, align: "right" });
+      Book.line(ctx, cx(0), yReq, cx(n - 1), yReq, Book.alpha(C.accent, 0.35), 1.5, [4, 4]);
+      Book.line(ctx, cx(n - 1), yTok, cx(0), yTok, Book.alpha(C.teal, 0.35), 1.5, [4, 4]);
+      STAGES.forEach(([name, sub], i) => {
+        const x = cx(i) - bw / 2;
+        const on = inReq ? i === active || i === STEPS[k][0] : i === n - 1 || i === 0 || i === 1 || i === 3;
+        const glow = inReq ? i === active : false;
+        Book.box(ctx, x, by, bw, bh, 8, glow ? Book.alpha(C.accent, 0.12) : C.surface, glow ? C.accent : on ? C.line2 : C.line, glow ? 2 : 1);
+        Book.text(ctx, name, cx(i), by + 22, { size: w < 560 ? 11.5 : 13, weight: 600, align: "center", serif: true });
+        Book.text(ctx, sub, cx(i), by + 42, { size: bw < 110 ? 9.5 : 10.5, align: "center", color: C.muted });
+        Book.line(ctx, cx(i), by + bh, cx(i), yTok, Book.alpha(C.line2, 0.6), 1);
+      });
+      if (inReq) {
+        const f = Book.ease(Math.min(1, (T - k * DUR) / (DUR * 0.8)));
+        const x = Book.lerp(cx(STEPS[k][0]), cx(STEPS[k][1]), f);
+        ctx.fillStyle = C.accent; ctx.beginPath(); ctx.arc(x, yReq, 7, 0, 7); ctx.fill();
+        Book.text(ctx, "prompt", x, yReq - 15, { size: 10.5, color: C.accent, align: "center", weight: 600 });
+      } else {
+        const s = T - STEPS.length * DUR;
+        for (let j = 0; j < 14; j++) {
+          const age = s - j * 0.32;
+          if (age < 0 || age > 1.6) continue;
+          const x = Book.lerp(cx(n - 1), cx(0), Math.min(1, age / 1.6));
+          Book.box(ctx, x - 9, yTok - 7, 18, 14, 3, Book.alpha(C.teal, 0.85));
+        }
+        Book.text(ctx, "tokens streamed: " + Math.max(0, Math.floor(s / 0.32)), cx(n - 1), by - 14, { size: 11, color: C.teal, align: "center", weight: 700, mono: true });
+      }
+      const cap = inReq ? STEPS[k][2] : STREAM_CAP;
+      const words = cap.split(" "), lines = [""];
+      ctx.font = "16px 'EB Garamond', serif";
+      words.forEach((wd) => { const tl = lines[lines.length - 1] + (lines[lines.length - 1] ? " " : "") + wd; if (ctx.measureText(tl).width > w - 2 * padX) lines.push(wd); else lines[lines.length - 1] = tl; });
+      lines.forEach((ln, i) => Book.text(ctx, ln, padX, h - 14 - (lines.length - 1 - i) * 20, { size: 16, serif: true, weight: 400, color: C.ink2 }));
+    },
+  });
+  const b = document.getElementById("st-toggle");
+  b.onclick = () => { api.toggle(); b.textContent = api.playing ? "⏸ Pause" : "▶ Play"; };
+})();
+
+/* ---------------- FIG 14.2: routing with prefix caches ---------------- */
+(function () {
+  const REPL = 4, CAP = 6, SESS = 16, NREQ = 240, RATE = 12, DRAIN = 12000, NEW_TOK = 200;
+  const rnd = Book.rng(2024);
+  const prefix = Array.from({ length: SESS }, () => 1500 + Math.floor(rnd() * 1500));
+  const weights = Array.from({ length: SESS }, (_, i) => 1 / Math.pow(i + 1, 0.9));
+  const wsum = weights.reduce((a, b) => a + b, 0);
+  const pick = () => { let r = rnd() * wsum; for (let i = 0; i < SESS; i++) { r -= weights[i]; if (r <= 0) return i; } return SESS - 1; };
+  const arrivals = [];
+  let t0 = 0;
+  for (let i = 0; i < NREQ; i++) { t0 += -Math.log(1 - rnd()) / RATE; arrivals.push({ t: t0, s: pick() }); }
+  const home = Array.from({ length: SESS }, (_, i) => (i * 7 + 3) % REPL);
+
+  function simulate(pol) {
+    const caches = Array.from({ length: REPL }, () => []);   // LRU: most recent last
+    const out = new Array(REPL).fill(0);
+    let last = 0, rr = 0;
+    const log = [];
+    for (const a of arrivals) {
+      const dt = a.t - last; last = a.t;
+      for (let r = 0; r < REPL; r++) out[r] = Math.max(0, out[r] - DRAIN * dt);
+      let r;
+      const minOut = Math.min(...out), least = out.indexOf(minOut);
+      if (pol === "rr") r = rr++ % REPL;
+      else if (pol === "ll") r = least;
+      else { const pref = caches.findIndex((c) => c.includes(a.s)); const p = pref >= 0 ? pref : home[a.s]; r = out[p] > minOut + 2000 ? least : p; }
+      const c = caches[r], hit = c.includes(a.s);
+      if (hit) c.splice(c.indexOf(a.s), 1);
+      c.push(a.s); if (c.length > CAP) c.shift();
+      const cost = (hit ? 0 : prefix[a.s]) + NEW_TOK;
+      const ttft = (out[r] + cost) / DRAIN;
+      out[r] += cost;
+      log.push({ t: a.t, s: a.s, r, hit, cost, ttft, out: out[r], cache: c.slice() });
+    }
+    const hits = log.filter((x) => x.hit).length;
+    const sorted = log.map((x) => x.ttft).sort((a, b) => a - b);
+    const per = new Array(REPL).fill(0); log.forEach((x) => per[x.r]++);
+    return { log, hitRate: hits / log.length, work: log.reduce((a, x) => a + x.cost, 0), mean: sorted.reduce((a, b) => a + b, 0) / sorted.length, p99: sorted[Math.floor(0.99 * sorted.length)], per };
+  }
+  const SIM = { rr: simulate("rr"), ll: simulate("ll"), px: simulate("px") };
+  let pol = "px";
+  const color = (s) => "hsl(" + Math.round((s * 360) / SESS + 15) + ",48%," + (Book.colors().dark ? "62%" : "46%") + ")";
+  const rd = document.getElementById("rt-read");
+  const SPEED = 1.6;
+
+  const rt = Book.canvas(document.getElementById("rt"), {
+    height: (w) => (w < 560 ? 360 : 330),
+    draw(ctx, w, h, T) {
+      const C = Book.colors(), S = SIM[pol];
+      const end = arrivals[arrivals.length - 1].t + 1.5;
+      const now = Math.min(T * SPEED, end);
+      const pad = 14, colW = (w - 2 * pad) / REPL;
+      const routerY = 34, repY = 120;
+      Book.box(ctx, w / 2 - 70, routerY - 18, 140, 34, 8, C.surface, C.accent, 1.5);
+      Book.text(ctx, { rr: "Round-robin router", ll: "Least-loaded router", px: "Prefix-aware router" }[pol], w / 2, routerY - 1, { size: 12, weight: 600, align: "center", serif: true });
+      const lastFor = new Array(REPL).fill(null);
+      S.log.forEach((x) => { if (x.t <= now) lastFor[x.r] = x; });
+      for (let r = 0; r < REPL; r++) {
+        const x0 = pad + r * colW + 6, cw = colW - 12;
+        Book.box(ctx, x0, repY, cw, h - repY - 12, 8, Book.alpha(C.surface, 0.6), C.line2);
+        Book.text(ctx, "replica " + (r + 1), x0 + 10, repY + 16, { size: 11.5, weight: 600, color: C.ink2 });
+        // cache slots
+        Book.text(ctx, "prefix cache", x0 + 10, repY + 38, { size: 10, color: C.muted });
+        const cache = lastFor[r] ? lastFor[r].cache : [];
+        const sw = Math.min(22, (cw - 20 - (CAP - 1) * 4) / CAP);
+        for (let i = 0; i < CAP; i++) {
+          const sx = x0 + 10 + i * (sw + 4), sy = repY + 48;
+          const s = cache[i];
+          Book.box(ctx, sx, sy, sw, sw, 4, s == null ? Book.alpha(C.line, 0.6) : color(s));
+        }
+        // queued work bar
+        const qd = lastFor[r] ? Math.max(0, lastFor[r].out - DRAIN * (now - lastFor[r].t)) : 0;
+        const barH = h - repY - 110, frac = Math.min(1, qd / 30000);
+        Book.text(ctx, "queued work", x0 + 10, repY + 92, { size: 10, color: C.muted });
+        Book.box(ctx, x0 + 10, repY + 100, cw - 20, barH, 4, Book.alpha(C.line, 0.5));
+        Book.box(ctx, x0 + 10, repY + 100 + barH * (1 - frac), cw - 20, barH * frac, 4, Book.alpha(qd > 15000 ? C.red : C.amber, 0.75));
+        Book.text(ctx, (qd / 1000).toFixed(1) + "k tok", x0 + cw / 2, repY + 100 + barH + 0, { size: 10, color: C.muted, align: "center", base: "bottom" });
+      }
+      // packets in flight
+      S.log.forEach((x) => {
+        const age = now - x.t;
+        if (age < 0 || age > 0.9) return;
+        const tx = pad + x.r * colW + colW / 2, f = Math.min(1, age / 0.45);
+        const px = Book.lerp(w / 2, tx, Book.ease(f)), py = Book.lerp(routerY + 18, repY - 10, Book.ease(f));
+        ctx.globalAlpha = age > 0.6 ? 1 - (age - 0.6) / 0.3 : 1;
+        ctx.fillStyle = color(x.s); ctx.beginPath(); ctx.arc(px, py, 6, 0, 7); ctx.fill();
+        if (f >= 1) { ctx.strokeStyle = x.hit ? C.green : C.red; ctx.lineWidth = 2.5; ctx.beginPath(); ctx.arc(px, py, 10, 0, 7); ctx.stroke(); }
+        ctx.globalAlpha = 1;
+      });
+      // readout (running totals)
+      const seen = S.log.filter((x) => x.t <= now);
+      const hits = seen.filter((x) => x.hit).length;
+      const work = seen.reduce((a, x) => a + x.cost, 0);
+      const ttfts = seen.map((x) => x.ttft).sort((a, b) => a - b);
+      const mean = ttfts.length ? ttfts.reduce((a, b) => a + b, 0) / ttfts.length : 0;
+      const p99 = ttfts.length ? ttfts[Math.floor(0.99 * (ttfts.length - 1))] : 0;
+      const ms = (v) => (v < 1 ? Math.round(v * 1000) + " <small>ms</small>" : v.toFixed(2) + " <small>s</small>");
+      rd.innerHTML = [
+        ["Requests", seen.length + " / " + NREQ],
+        ["Cache hit rate", (seen.length ? Math.round((100 * hits) / seen.length) : 0) + "%"],
+        ["Prefill work", Math.round(work / 1000).toLocaleString() + "k <small>tokens</small>"],
+        ["Mean TTFT", ms(mean)],
+        ["p99 TTFT", ms(p99)],
+      ].map(([k, v]) => '<div class="stat"><div class="k">' + k + '</div><div class="v">' + v + "</div></div>").join("");
+    },
+  });
+  Book.seg(document.getElementById("rt-pol"), (v) => { pol = v; rt.t = 0; rt.play(); });
+  document.getElementById("rt-replay").onclick = () => { rt.t = 0; rt.play(); };
+})();
+</script>
+</body>
+</html>
