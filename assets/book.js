@@ -28,7 +28,7 @@
     { n: 12, slug: "12-parallelism", title: "Parallelism & Mixture of Experts", blurb: "Tensor, pipeline, data and expert parallelism; fitting giants across GPUs." },
     { n: 13, slug: "13-metrics", title: "Measuring Performance", blurb: "TTFT, TPOT, throughput, goodput, percentiles and honest benchmarking." },
     { n: 14, slug: "14-serving-systems", title: "Serving Systems & Architecture", blurb: "Inside vLLM-style engines, routers, prefix-aware load balancing, disaggregation." },
-    { n: 15, soon: true, slug: "15-cost-and-capacity", title: "Cost & Capacity Planning", blurb: "$/million tokens, Little's law, and sizing a fleet for real traffic." },
+    { n: 15, slug: "15-cost-and-capacity", title: "Cost & Capacity Planning", blurb: "$/million tokens, Little's law, and sizing a fleet for real traffic." },
     { n: 16, soon: true, slug: "16-production", title: "Production Playbook & Capstone", blurb: "Observability, autoscaling, reliability — and designing a real system end-to-end." },
   ];
 
@@ -382,6 +382,10 @@
     ["CUDA graph", "A recorded sequence of GPU kernel launches that can be replayed with a single launch, cutting CPU overhead for small decode steps.", ["CUDA graph", "CUDA graphs"]],
     ["Decode", "The token-by-token generation phase. Each step processes one new token per sequence and is usually memory-bound.", ["decode phase", "decode step", "decode steps"]],
     ["Draft model", "A small, fast model that proposes tokens for a larger target model to verify in speculative decoding.", ["draft model"]],
+    ["Autoscaling", "Adding and removing replicas automatically as traffic changes, so you pay for fewer idle GPU-hours.", ["autoscaling", "autoscaled"]],
+    ["Headroom", "Spare capacity kept on purpose, so bursts, failures and deploys don't push latency past its targets.", ["headroom"]],
+    ["Little's law", "For any stable queue: average number in the system = arrival rate × average time each item spends in it.", ["Little's law"]],
+    ["Utilization", "The share of paid GPU time spent doing useful work. Cost per token is divided by it.", ["utilization"]],
     ["Disaggregated serving", "Running prefill and decode on separate pools of GPUs and moving each request's KV cache from one to the other.", ["disaggregated serving", "disaggregation", "disaggregated"]],
     ["LoRA", "Low-rank adaptation: a small add-on to a base model's weights used for fine-tuning. Many LoRA adapters can share one copy of the base model.", ["LoRA"]],
     ["Replica", "One complete copy of the model and its serving engine. A fleet scales out by adding replicas.", ["replica", "replicas"]],

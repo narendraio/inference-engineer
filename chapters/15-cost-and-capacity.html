@@ -1,0 +1,342 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Cost &amp; Capacity Planning — The Inference Engineer</title>
+<meta name="description" content="$/million tokens, Little&#x27;s law, and sizing a fleet for real traffic.">
+<meta property="og:type" content="book">
+<meta property="og:site_name" content="The Inference Engineer">
+<meta property="og:title" content="Cost &amp; Capacity Planning — The Inference Engineer">
+<meta property="og:description" content="$/million tokens, Little&#x27;s law, and sizing a fleet for real traffic.">
+<meta property="og:url" content="https://narendraio.github.io/inference-engineer/chapters/15-cost-and-capacity.html">
+<meta property="og:image" content="https://narendraio.github.io/inference-engineer/assets/og.jpg">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta name="twitter:card" content="summary_large_image">
+<script>try{var t=localStorage.getItem('ieb-theme');if(t==='light'||t==='dark')document.documentElement.dataset.theme=t}catch(e){}</script>
+<link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=EB+Garamond:ital,wght@0,400;0,500;0,600;0,700;1,400;1,500;1,600&family=Inter:wght@400;500;600&family=IBM+Plex+Mono:wght@400;500;600&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="../assets/book.css">
+</head>
+<body data-root="../" data-chapter="15">
+<main class="main"><article class="content">
+
+<header class="chapter-hero">
+  <div class="bignum">15</div>
+  <div class="kicker">Chapter 15 · Scale &amp; Production</div>
+  <h1>Cost &amp; Capacity Planning</h1>
+  <p class="lead">Sooner or later someone asks two questions: what does a million tokens cost us, and how many GPUs do we need for launch day? This chapter turns everything so far into those two numbers.</p>
+  <div class="meta"><span>⏱ 22 min read</span><span>▶ 2 interactives</span></div>
+</header>
+
+<div class="objectives">
+  <h4>By the end of this chapter you will</h4>
+  <ul>
+    <li>Compute cost per million tokens from GPU price, throughput and utilization.</li>
+    <li>Explain how model size, precision, context length and latency targets set that throughput.</li>
+    <li>Size a fleet for peak traffic with Little's law and sensible headroom.</li>
+    <li>Know the levers that cut cost, and roughly how much each one is worth.</li>
+  </ul>
+</div>
+
+<h2><span class="sec">15.1</span>The unit economics</h2>
+<p>A GPU costs the same per hour whether it is busy or idle. So the cost of a token is simply what you pay for the hardware divided by how many tokens it produces in that time:</p>
+<div class="formula">$ per 1M output tokens = <span class="v">GPUs × $ per GPU-hour</span> ÷ (<span class="v">tokens/s</span> × 3,600 × <span class="v">utilization</span>) × 10<sup>6</sup><small>Utilization is the share of paid hours the GPUs spend doing useful work.</small></div>
+<p>A worked example. One GPU rented at $3 an hour serves an 8B model at 3,000 output tokens per second when fully busy. Busy around the clock, it produces 10.8 million tokens an hour, so a million tokens cost about $0.28. Busy only 40% of the time, the same million tokens cost $0.69. The hardware didn't change; the idle hours did.</p>
+<p>Two consequences shape everything else in this chapter. First, <b>throughput is the denominator</b>: every technique in Parts II and III that raises tokens per second lowers your cost in proportion. Second, <b>utilization is a multiplier</b>: a fleet that is half idle doubles your price per token, no matter how fast the engine is.</p>
+
+<div class="callout insight">
+  <div class="tag">★ Key idea · input tokens are cheaper</div>
+  <p>Prefill processes a whole prompt in one parallel pass and is compute-bound, so a GPU gets through input tokens many times faster than output tokens, which come one decode step at a time. That is why hosted APIs price input tokens several times lower than output tokens, and cached input lower still. When you estimate your own costs, count the two separately.</p>
+</div>
+
+<h2><span class="sec">15.2</span>What sets the throughput</h2>
+<p>For decode, Chapter 4's roofline gives a good first estimate. Each step reads all the weights once plus the KV cache of every sequence in the batch. If the step is memory-bound, its time is roughly the bytes read divided by memory bandwidth, and the batch produces one token per sequence per step. Bigger batches share the weight read, so throughput rises, but each step reads more KV cache, so it gets slower. Your latency target (TPOT, Chapter 13) caps the batch; GPU memory caps it too.</p>
+<p>The calculator below runs that estimate. It picks the smallest number of GPUs that holds the weights with room left for the KV cache, then the largest batch that fits in memory and still meets your TPOT target, and prices the result.</p>
+
+<div class="figure wide">
+  <div class="fig-head"><span class="label">FIG 15.1</span><span class="title">Cost per million output tokens</span><span class="badge">interactive</span></div>
+  <div class="controls" style="border-top:0;border-bottom:1px solid var(--line)">
+    <select id="cc-model"><option value="m8">8B model</option><option value="m70" selected>70B model</option><option value="m405">405B model</option></select>
+    <select id="cc-gpu"><option value="l4">L4 · 24 GB · $0.80/h</option><option value="a100">A100 · 80 GB · $1.80/h</option><option value="h100" selected>H100 · 80 GB · $3.00/h</option><option value="h200">H200 · 141 GB · $3.80/h</option><option value="b200">B200 · 180 GB · $6.00/h</option></select>
+    <div class="seg" id="cc-prec"><button data-v="bf16">BF16</button><button data-v="fp8" class="on">FP8</button><button data-v="int4">INT4 weights</button></div>
+  </div>
+  <div class="controls" style="border-top:0;border-bottom:1px solid var(--line)">
+    <div class="slider"><div class="row"><span>Average context (tokens)</span><b id="cc-ctx-v"></b></div><input type="range" id="cc-ctx" min="10" max="15" step="0.25" value="12"></div>
+    <div class="slider"><div class="row"><span>TPOT target</span><b id="cc-tpot-v"></b></div><input type="range" id="cc-tpot" min="15" max="100" step="5" value="40"></div>
+    <div class="slider"><div class="row"><span>Utilization</span><b id="cc-util-v"></b></div><input type="range" id="cc-util" min="20" max="100" step="5" value="60"></div>
+  </div>
+  <div class="stage"><canvas id="cc"></canvas></div>
+  <div class="readout" id="cc-read"></div>
+  <div class="caption"><b>Top:</b> time per decode step (TPOT) as the batch grows, against your target. <b>Bottom:</b> cost per million output tokens at the chosen utilization. The dot marks the largest batch that fits in memory and meets the target. Raising the batch lowers cost until latency or memory stops you. This is a roofline estimate with assumed efficiencies (75% of memory bandwidth, 50% of peak compute) and illustrative hourly prices; real engines land in the same range, but measure yours.</div>
+</div>
+
+<p>Try a few experiments. Move the 70B model from BF16 to FP8: it needs half as many GPUs for the same batch, so cost per token halves. Raise the average context from 4k to 32k tokens and the KV cache crowds out the batch: cost per token climbs even though the model didn't change. Tighten the TPOT target and you trade cost for speed, one step at a time.</p>
+
+<h2><span class="sec">15.3</span>Sizing a fleet</h2>
+<p>Capacity planning starts from traffic, not hardware. You need three numbers: the <b>peak request rate</b> (requests per second in the busiest hour, not the daily average), the <b>average output length</b>, and the <b>per-replica throughput</b> you measured at your latency target. Then:</p>
+<div class="formula">replicas = <span class="v">peak req/s × output tokens per request</span> ÷ (<span class="v">tokens/s per replica</span> × <span class="v">target utilization</span>)<small>Target utilization of 60–75% leaves headroom for bursts, failures and slow deploys.</small></div>
+<p>A second check comes from <b>Little's law</b>, which holds for any stable queue: the average number of requests in the system equals the arrival rate times the average time each spends there.</p>
+<div class="formula">requests in flight = <span class="v">arrival rate</span> × <span class="v">average end-to-end latency</span><small>50 req/s × 12 s per response = 600 requests in flight, spread across all replicas.</small></div>
+<p>Divide that by the number of replicas and you get the batch each one must hold. If it's more than the batch your memory and latency target allow (Fig 15.1), you need more replicas than the throughput formula suggested.</p>
+
+<div class="figure wide">
+  <div class="fig-head"><span class="label">FIG 15.2</span><span class="title">A day of traffic: fixed fleet versus autoscaling</span><span class="badge">interactive</span></div>
+  <div class="controls" style="border-top:0;border-bottom:1px solid var(--line)">
+    <div class="slider"><div class="row"><span>Peak traffic (req/s)</span><b id="fs-peak-v"></b></div><input type="range" id="fs-peak" min="5" max="200" step="5" value="50"></div>
+    <div class="slider"><div class="row"><span>Avg output tokens</span><b id="fs-out-v"></b></div><input type="range" id="fs-out" min="100" max="2000" step="50" value="400"></div>
+    <div class="slider"><div class="row"><span>Tokens/s per replica</span><b id="fs-thr-v"></b></div><input type="range" id="fs-thr" min="500" max="10000" step="250" value="3000"></div>
+  </div>
+  <div class="controls" style="border-top:0;border-bottom:1px solid var(--line)">
+    <div class="slider"><div class="row"><span>Target utilization</span><b id="fs-util-v"></b></div><input type="range" id="fs-util" min="40" max="90" step="5" value="70"></div>
+    <div class="slider"><div class="row"><span>$ per replica-hour</span><b id="fs-price-v"></b></div><input type="range" id="fs-price" min="1" max="30" step="0.5" value="6"></div>
+    <div class="slider"><div class="row"><span>Minimum replicas (autoscaling)</span><b id="fs-min-v"></b></div><input type="range" id="fs-min" min="1" max="10" step="1" value="2"></div>
+  </div>
+  <div class="stage"><canvas id="fs"></canvas></div>
+  <div class="readout" id="fs-read"></div>
+  <div class="caption"><b>The shaded curve is a typical day of traffic</b>: busiest in the afternoon, a quarter of the peak before dawn. A fixed fleet must be sized for the peak all day long (dashed line). An autoscaled fleet follows the curve hour by hour (steps), never dropping below its minimum. The readout compares the two in replica-hours and dollars per day.</div>
+</div>
+
+<div class="callout example">
+  <div class="tag">● Real world · filling the troughs</div>
+  <p>Autoscaling large models is slower than autoscaling web servers: loading tens or hundreds of gigabytes of weights takes minutes, so teams scale on trends rather than spikes and keep warm spare capacity. Another common trick is to keep the fleet at a steady size and fill the overnight trough with work that can wait: batch evaluation, summarising documents, generating training data. The GPUs stay busy, which is the same as making them cheaper.</p>
+</div>
+
+<p>The arithmetic is simple enough to keep in a script next to your dashboards:</p>
+<pre data-title="python · capacity.py"><code class="py">
+import math
+
+def replicas_needed(peak_rps, out_tokens, tok_per_s_per_replica, target_util=0.7):
+    """Replicas to serve peak decode load with headroom."""
+    return math.ceil(peak_rps * out_tokens / (tok_per_s_per_replica * target_util))
+
+def in_flight(peak_rps, ttft_s, out_tokens, tpot_s):
+    """Little's law: requests in the system at once."""
+    return peak_rps * (ttft_s + out_tokens * tpot_s)
+
+def cost_per_million(gpus, usd_per_gpu_hour, tok_per_s, utilization):
+    return gpus * usd_per_gpu_hour / (tok_per_s * 3600 * utilization) * 1e6
+
+peak, out = 50, 400                       # busiest hour: 50 req/s, 400 output tokens each
+n = replicas_needed(peak, out, tok_per_s_per_replica=3000)
+batch = in_flight(peak, ttft_s=0.5, out_tokens=out, tpot_s=0.03) / n
+print(f"{n} replicas, about {batch:.0f} sequences in flight per replica")
+print(f"${cost_per_million(2, 3.0, 3000, 0.6):.2f} per 1M output tokens")
+</code></pre>
+
+<h2><span class="sec">15.4</span>The levers, and what they're worth</h2>
+<p>Every chapter so far has been, in part, a chapter about cost. Here they are in one place. The ranges are rough and overlap; real savings depend on your traffic and should be measured.</p>
+<div class="table-wrap"><table>
+  <tr><th>Lever</th><th>How it saves</th><th>Typical effect</th><th>Chapter</th></tr>
+  <tr><td>Batching well</td><td>Shares each weight read across many users</td><td>The largest single factor; often several times</td><td class="num">7</td></tr>
+  <tr><td>Quantization</td><td>Fewer bytes per weight: fewer GPUs, bigger batches</td><td>Up to ~2× from FP8, more from INT4</td><td class="num">9</td></tr>
+  <tr><td>Prefix caching</td><td>Skips prefill for repeated prompts</td><td>Large for chat, agents and long system prompts</td><td class="num">8, 14</td></tr>
+  <tr><td>Smaller KV cache</td><td>GQA, MLA, FP8 KV: room for bigger batches</td><td>Grows with context length</td><td class="num">5, 10</td></tr>
+  <tr><td>Speculative decoding</td><td>More tokens per expensive pass</td><td>Mostly latency; helps cost at low batch sizes</td><td class="num">11</td></tr>
+  <tr><td>Model choice and routing</td><td>Send easy requests to a smaller model</td><td>Can be an order of magnitude</td><td class="num">14</td></tr>
+  <tr><td>Utilization</td><td>Autoscaling, filling troughs with batch work</td><td>Directly divides cost per token</td><td class="num">15</td></tr>
+  <tr><td>Pricing model</td><td>Reserved or committed capacity, spot for batch jobs</td><td>Often a large discount on list price</td><td class="num">—</td></tr>
+</table></div>
+
+<div class="callout warn">
+  <div class="tag">▲ Watch out · build versus buy</div>
+  <p>Self-hosting only beats a per-token API when your GPUs stay busy. At low or spiky traffic, a hosted API charges you only for tokens you use, while your own fleet charges you for every idle hour. Before building, estimate your utilization honestly, and include the engineers who will run the fleet in the cost.</p>
+</div>
+
+<div class="takeaways">
+  <h3>Key takeaways</h3>
+  <ul>
+    <li>Cost per token = hardware cost ÷ (throughput × utilization). Raise either and cost falls.</li>
+    <li>Throughput comes from the roofline: weights and KV cache read per step, capped by memory and your TPOT target.</li>
+    <li>Size fleets for the <b>peak</b>, with 25–40% headroom; check the batch per replica with <b>Little's law</b>.</li>
+    <li>Idle hours are the hidden cost: autoscale, and fill troughs with batch work.</li>
+    <li>The biggest levers are batching, quantization, caching and choosing the smallest model that does the job.</li>
+  </ul>
+</div>
+
+<div class="quiz-block">
+  <h3>Check yourself</h3>
+  <div class="quiz" data-answer="1">
+    <div class="q">1. Two GPUs at $3/hour each serve 4,000 output tokens/s when busy, and are busy half the time. About what does a million output tokens cost?</div>
+    <div class="opts"><button>$0.21</button><button>$0.83</button><button>$1.50</button><button>$6.00</button></div>
+    <div class="explain">$6 per hour ÷ (4,000 × 3,600 × 0.5 tokens per hour) × 10⁶ ≈ $0.83.</div>
+  </div>
+  <div class="quiz" data-answer="2">
+    <div class="q">2. Peak traffic is 20 req/s and each response takes 10 s end to end. How many requests are in flight at peak?</div>
+    <div class="opts"><button>2</button><button>30</button><button>200</button><button>2,000</button></div>
+    <div class="explain">Little's law: 20 requests/s × 10 s = 200 requests in the system at once.</div>
+  </div>
+  <div class="quiz" data-answer="0">
+    <div class="q">3. Average context grows from 4k to 32k tokens on the same hardware. Cost per output token most likely…</div>
+    <div class="opts"><button>Rises, because the KV cache limits the batch and makes each step read more</button><button>Falls, because prefill is cheaper per token</button><button>Stays the same; only the weights matter</button><button>Halves, because of prefix caching</button></div>
+    <div class="explain">Each sequence's KV cache is eight times larger: fewer sequences fit, and each step reads more bytes, so throughput drops.</div>
+  </div>
+</div>
+
+<nav id="chapter-nav"></nav>
+</article></main>
+<script src="../assets/book.js"></script>
+<script>
+/* ---------------- FIG 15.1: cost per million tokens ---------------- */
+(function () {
+  const MODELS = {
+    m8: { P: 8e9, L: 32, kvh: 8, hd: 128 },
+    m70: { P: 70e9, L: 80, kvh: 8, hd: 128 },
+    m405: { P: 405e9, L: 126, kvh: 8, hd: 128 },
+  };
+  const GPUS = {   // memory GB, bandwidth GB/s, dense BF16 TFLOPS, FP8 support, illustrative $/hour
+    l4: { mem: 24, bw: 300, tf: 120, fp8: true, price: 0.8 },
+    a100: { mem: 80, bw: 2039, tf: 312, fp8: false, price: 1.8 },
+    h100: { mem: 80, bw: 3350, tf: 989, fp8: true, price: 3.0 },
+    h200: { mem: 141, bw: 4800, tf: 989, fp8: true, price: 3.8 },
+    b200: { mem: 180, bw: 8000, tf: 2250, fp8: true, price: 6.0 },
+  };
+  const st = { model: "m70", gpu: "h100", prec: "fp8", ctx: 4096, tpot: 40, util: 0.6 };
+
+  function plan() {
+    const M = MODELS[st.model], G = GPUS[st.gpu];
+    const wB = { bf16: 2, fp8: 1, int4: 0.55 }[st.prec];
+    const W = M.P * wB;
+    const kvB = 2 * M.L * M.kvh * M.hd * (st.prec === "fp8" ? 1 : 2);
+    let tp = 0;
+    for (const t of [1, 2, 4, 8]) if (W <= 0.65 * t * G.mem * 1e9) { tp = t; break; }
+    if (!tp) return { fit: false };
+    const perSeq = st.ctx * kvB;
+    const avail = tp * G.mem * 1e9 * 0.9 - W;
+    const bmem = Math.max(0, Math.min(1024, Math.floor(avail / perSeq)));
+    const tf = G.tf * (st.prec === "fp8" && G.fp8 ? 2 : 1);
+    const step = (B) => Math.max((W + B * perSeq) / (tp * G.bw * 1e9 * 0.75), (2 * M.P * B) / (tp * tf * 1e12 * 0.5)) * 1000 + 1.5;
+    const cost = (B) => (tp * G.price) / ((B / (step(B) / 1000)) * 3600 * st.util) * 1e6;
+    let best = 0;
+    for (let B = 1; B <= bmem; B++) if (step(B) <= st.tpot) best = B;
+    return { fit: true, tp, W, perSeq, bmem, step, cost, best, G };
+  }
+
+  const rd = document.getElementById("cc-read");
+  const cc = Book.canvas(document.getElementById("cc"), {
+    animate: false,
+    height: (w) => (w < 560 ? 340 : 300),
+    draw(ctx, w, h) {
+      const C = Book.colors(), p = plan();
+      if (!p.fit || p.bmem < 1) {
+        Book.text(ctx, p.fit ? "Weights fit, but no memory is left for the KV cache at this context length." : "This model does not fit on 8 of these GPUs at this precision.", w / 2, h / 2, { size: 15, serif: true, align: "center", color: C.red });
+        rd.innerHTML = '<div class="stat"><div class="k">Result</div><div class="v">Pick a bigger GPU, lower precision or shorter context</div></div>';
+        return;
+      }
+      const L = 58, R = w - 16, top = 24, gap = 36, ph = (h - top - gap - 40) / 2;
+      const maxB = Math.max(2, p.bmem), lg = Math.log2(maxB);
+      const X = (B) => L + (R - L) * Math.log2(B) / lg;
+      const Bs = [];
+      for (let B = 1; B <= maxB; B = B < 8 ? B + 1 : Math.ceil(B * 1.12)) Bs.push(B);
+      if (Bs[Bs.length - 1] !== maxB) Bs.push(maxB);
+      // TPOT panel
+      const tMax = Math.max(st.tpot * 1.6, p.step(maxB) * 1.1);
+      const Y1 = (v) => top + ph - ph * Math.min(v, tMax) / tMax;
+      Book.text(ctx, "time per step (TPOT)", L, top - 10, { size: 12, weight: 600, serif: true });
+      Book.line(ctx, L, top + ph, R, top + ph, C.line2);
+      [0, 0.5, 1].forEach((f) => Book.text(ctx, Math.round(tMax * f) + " ms", L - 6, Y1(tMax * f), { size: 10, color: C.muted, align: "right" }));
+      Book.line(ctx, L, Y1(st.tpot), R, Y1(st.tpot), Book.alpha(C.amber, 0.9), 1.2, [5, 4]);
+      Book.text(ctx, "target " + st.tpot + " ms", R - 2, Y1(st.tpot) - 8, { size: 10.5, color: C.amber, align: "right", weight: 600 });
+      ctx.beginPath(); Bs.forEach((B, i) => (i ? ctx.lineTo(X(B), Y1(p.step(B))) : ctx.moveTo(X(B), Y1(p.step(B))))); ctx.strokeStyle = C.indigo; ctx.lineWidth = 2.2; ctx.stroke();
+      // cost panel
+      const y0 = top + ph + gap;
+      const cMax = p.cost(1), cMin = p.cost(maxB);
+      const ly = (v) => Math.log10(v);
+      const Y2 = (v) => y0 + ph - ph * (ly(v) - ly(cMin * 0.8)) / (ly(cMax * 1.1) - ly(cMin * 0.8));
+      Book.text(ctx, "$ per 1M output tokens (log scale)", L, y0 - 10, { size: 12, weight: 600, serif: true });
+      Book.line(ctx, L, y0 + ph, R, y0 + ph, C.line2);
+      [cMax, Math.sqrt(cMax * cMin), cMin].forEach((v) => Book.text(ctx, "$" + (v < 1 ? v.toFixed(2) : v < 10 ? v.toFixed(1) : Math.round(v)), L - 6, Y2(v), { size: 10, color: C.muted, align: "right" }));
+      ctx.beginPath(); Bs.forEach((B, i) => (i ? ctx.lineTo(X(B), Y2(p.cost(B))) : ctx.moveTo(X(B), Y2(p.cost(B))))); ctx.strokeStyle = C.teal; ctx.lineWidth = 2.2; ctx.stroke();
+      // x axis
+      [1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024].filter((B) => B <= maxB).forEach((B) => Book.text(ctx, "" + B, X(B), y0 + ph + 13, { size: 10, color: C.muted, align: "center" }));
+      Book.text(ctx, "batch size (sequences) →", R, h - 6, { size: 10.5, color: C.muted, align: "right" });
+      Book.text(ctx, "memory limit: " + p.bmem, X(maxB), top + ph + 13, { size: 10, color: C.muted, align: "right" });
+      if (p.best) {
+        const B = p.best;
+        Book.line(ctx, X(B), top, X(B), y0 + ph, Book.alpha(C.ink, 0.45), 1, [3, 3]);
+        ctx.fillStyle = C.indigo; ctx.beginPath(); ctx.arc(X(B), Y1(p.step(B)), 5, 0, 7); ctx.fill();
+        ctx.fillStyle = C.teal; ctx.beginPath(); ctx.arc(X(B), Y2(p.cost(B)), 5, 0, 7); ctx.fill();
+      } else {
+        Book.text(ctx, "Even a batch of 1 misses the TPOT target", (L + R) / 2, top + ph / 2, { size: 13, color: C.red, align: "center", weight: 600 });
+      }
+      const B = p.best || 1, thr = B / (p.step(B) / 1000);
+      const usd = (v) => "$" + (v < 1 ? v.toFixed(2) : v < 100 ? v.toFixed(1) : Math.round(v).toLocaleString());
+      rd.innerHTML = [
+        ["GPUs per replica", p.tp + " <small>× " + st.gpu.toUpperCase() + "</small>"],
+        ["Weights", Book.bytes(p.W)],
+        ["Batch", p.best ? B + " <small>of " + p.bmem + " max</small>" : "—"],
+        ["TPOT", p.step(B).toFixed(1) + " <small>ms</small>"],
+        ["Throughput", Math.round(thr).toLocaleString() + " <small>tok/s</small>"],
+        ["$ / 1M output tokens", usd(p.cost(B))],
+      ].map(([k, v]) => '<div class="stat"><div class="k">' + k + '</div><div class="v">' + v + "</div></div>").join("");
+    },
+  });
+  document.getElementById("cc-model").onchange = (e) => { st.model = e.target.value; cc.redraw(); };
+  document.getElementById("cc-gpu").onchange = (e) => { st.gpu = e.target.value; cc.redraw(); };
+  Book.seg(document.getElementById("cc-prec"), (v) => { st.prec = v; cc.redraw(); });
+  Book.slider("cc-ctx", "cc-ctx-v", (v) => Math.round(Math.pow(2, v) / 1024) + "k", (v) => { st.ctx = Math.round(Math.pow(2, v)); cc.redraw(); });
+  Book.slider("cc-tpot", "cc-tpot-v", (v) => v + " ms", (v) => { st.tpot = v; cc.redraw(); });
+  Book.slider("cc-util", "cc-util-v", (v) => v + "%", (v) => { st.util = v / 100; cc.redraw(); });
+})();
+
+/* ---------------- FIG 15.2: fleet sizing over a day ---------------- */
+(function () {
+  const st = { peak: 50, out: 400, thr: 3000, util: 0.7, price: 6, min: 2 };
+  const traffic = (hr) => st.peak * (0.25 + 0.75 * (0.5 - 0.5 * Math.cos((2 * Math.PI * (hr - 4)) / 24)));
+  const rd = document.getElementById("fs-read");
+  const fs = Book.canvas(document.getElementById("fs"), {
+    animate: false,
+    height: (w) => (w < 560 ? 280 : 250),
+    draw(ctx, w, h) {
+      const C = Book.colors();
+      const need = (r) => Math.ceil((r * st.out) / (st.thr * st.util));
+      const hours = Array.from({ length: 24 }, (_, i) => i);
+      const auto = hours.map((i) => Math.max(st.min, need(Math.max(traffic(i), traffic(i + 1)))));
+      const fixed = Math.max(st.min, need(st.peak));
+      const L = 44, R = w - 16, top = 22, bot = h - 30;
+      const yMax = Math.max(fixed, ...auto) * 1.15;
+      const X = (hr) => L + ((R - L) * hr) / 24, Y = (v) => bot - ((bot - top) * v) / yMax;
+      // traffic area, scaled so the peak sits at the fixed-fleet line
+      ctx.beginPath(); ctx.moveTo(X(0), bot);
+      for (let x = 0; x <= 24; x += 0.25) ctx.lineTo(X(x), Y((traffic(x) / st.peak) * fixed * 0.98));
+      ctx.lineTo(X(24), bot); ctx.closePath(); ctx.fillStyle = Book.alpha(C.teal, 0.14); ctx.fill();
+      // axes
+      Book.line(ctx, L, bot, R, bot, C.line2);
+      for (let v = 0; v <= yMax; v += Math.max(1, Math.ceil(yMax / 5))) Book.text(ctx, "" + v, L - 6, Y(v), { size: 10, color: C.muted, align: "right" });
+      [0, 6, 12, 18, 24].forEach((hr) => Book.text(ctx, String(hr).padStart(2, "0") + ":00", X(hr), bot + 13, { size: 10, color: C.muted, align: "center" }));
+      Book.text(ctx, "replicas", L - 38, top - 8, { size: 10.5, color: C.muted });
+      // fixed fleet
+      Book.line(ctx, L, Y(fixed), R, Y(fixed), C.indigo, 2, [6, 4]);
+      Book.text(ctx, "fixed fleet: " + fixed, R - 4, Y(fixed) - 9, { size: 11, color: C.indigo, align: "right", weight: 700 });
+      // autoscaled steps
+      ctx.beginPath();
+      hours.forEach((i) => { ctx.lineTo(X(i), Y(auto[i])); ctx.lineTo(X(i + 1), Y(auto[i])); });
+      ctx.strokeStyle = C.teal; ctx.lineWidth = 2.4; ctx.stroke();
+      Book.text(ctx, "autoscaled", X(0.3), Y(auto[0]) - 12, { size: 11, color: C.teal, weight: 700 });
+      // numbers
+      const fixedH = fixed * 24, autoH = auto.reduce((a, b) => a + b, 0);
+      const tokDay = hours.reduce((a, i) => a + traffic(i + 0.5) * 3600 * st.out, 0);
+      const inflight = st.peak * (0.5 + st.out * 0.03);
+      const usd = (v) => "$" + Math.round(v).toLocaleString();
+      rd.innerHTML = [
+        ["Peak output", Math.round(st.peak * st.out).toLocaleString() + " <small>tok/s</small>"],
+        ["In flight at peak", Math.round(inflight) + " <small>≈ " + Math.ceil(inflight / fixed) + " per replica</small>"],
+        ["Fixed fleet / day", usd(fixedH * st.price) + " <small>" + fixedH + " replica-h</small>"],
+        ["Autoscaled / day", usd(autoH * st.price) + " <small>" + autoH + " replica-h</small>"],
+        ["Saved", Math.round(100 * (1 - autoH / fixedH)) + "%"],
+        ["$ / 1M tokens (auto)", "$" + ((autoH * st.price) / (tokDay / 1e6)).toFixed(2)],
+      ].map(([k, v]) => '<div class="stat"><div class="k">' + k + '</div><div class="v">' + v + "</div></div>").join("");
+    },
+  });
+  const S = (id, key, fmt, scale) => Book.slider(id, id + "-v", fmt, (v) => { st[key] = scale ? v / scale : v; fs.redraw(); });
+  S("fs-peak", "peak", (v) => v + "");
+  S("fs-out", "out", (v) => v + "");
+  S("fs-thr", "thr", (v) => v.toLocaleString());
+  S("fs-util", "util", (v) => v + "%", 100);
+  S("fs-price", "price", (v) => "$" + v.toFixed(2));
+  S("fs-min", "min", (v) => v + "");
+})();
+</script>
+</body>
+</html>

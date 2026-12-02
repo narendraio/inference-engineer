@@ -15,9 +15,9 @@ It reads like a real book: two-page spreads, page turns, a cloth-bound cover, an
 | **I · Foundations** | 1. What Is Inference? · 2. The Transformer, From the Serving Seat · 3. Tokens, Logits & Sampling |
 | **II · The Physics of Inference** | 4. Prefill vs. Decode · 5. The KV Cache · 6. GPUs for Inference Engineers |
 | **III · Engine Techniques** | 7. Batching: Static to Continuous · 8. PagedAttention & Memory · 9. Quantization · 10. Making Attention Fast · 11. Speculative Decoding |
-| **IV · Scale & Production** | 12. Parallelism & Mixture of Experts · 13. Measuring Performance · 14. Serving Systems & Architecture · 15–16 *forthcoming* (cost & capacity, production playbook) |
+| **IV · Scale & Production** | 12. Parallelism & Mixture of Experts · 13. Measuring Performance · 14. Serving Systems & Architecture · 15. Cost & Capacity Planning · 16 *forthcoming* (production playbook) |
 
-Each chapter has animated figures, calculators (roofline, KV-cache size, quantization error, a latency-vs-load simulator, a request-routing simulator), worked examples, a summary and a short quiz.
+Each chapter has animated figures, calculators (roofline, KV-cache size, quantization error, a latency-vs-load simulator, a request-routing simulator, a cost-per-token calculator and a fleet sizer), worked examples, a summary and a short quiz.
 
 ### Reading features
 
@@ -63,7 +63,7 @@ assets/book.js        page layout and turning, glossary, bookmarks, magnifier,
 
 ## Contributing
 
-Corrections, clearer explanations, new figures, glossary entries and the forthcoming chapters (15–16) are all welcome. See [CONTRIBUTING.md](CONTRIBUTING.md).
+Corrections, clearer explanations, new figures, glossary entries and the final chapter (16) are all welcome. See [CONTRIBUTING.md](CONTRIBUTING.md).
 
 Hardware figures are approximate vendor specs and change quickly. Always measure on your own stack.
 
